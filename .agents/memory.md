@@ -398,3 +398,16 @@ probe evidence recorded here so a future audit does not redo it:
   `process.execPath` spawn-chain era (`Working...`, failed extension loads). Current daemon
   `/proc/<pid>/cmdline` is `node scripts/serve.mjs`; that log is the audit trail, not a live
   symptom. mistral-vibe answers 8790, freepi 8473, one state file each — coexistence holds.
+
+## 2026-11-26 — omp install path and daemon restart facts
+
+- `omp plugin link ~/projects/freepi-plugin` records the link in `~/.omp/agent/agent.db`, **not**
+  in `~/.omp/agent/settings.json` (that file only holds `skills`). Verify with
+  `omp models | grep freepi`, never a settings grep — and `omp models` can take ~30-60 s here
+  (it reads every provider), so a slow run is not a failure.
+- The resident daemon is a runit service: `sv restart freepi-loopback` is the supported way to
+  load changed `src/` code. The response cache survives (disk tier); a new pid plus a fresh
+  `server.json` is the proof it reloaded.
+- `~/.freepi-plugin/server.json.log` contains pre-fix spawn-chain history (`Working...`,
+  `Still starting`) from the era when the daemon could be spawned as an omp session. Judge live
+  state by `/proc/<pid>/cmdline` and the single state file, not by that log.
