@@ -201,7 +201,7 @@ export function findKey(path: string): SettingKey | undefined {
 }
 
 /** Merge a parsed JSON object over defaults, ignoring unknown/invalid fields. */
-function merge(raw: unknown): Settings {
+export function mergeSettings(raw: unknown): Settings {
   const s = defaultSettings();
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return s;
   const obj = raw as Record<string, unknown>;
@@ -232,7 +232,7 @@ function merge(raw: unknown): Settings {
 export async function loadSettings(): Promise<Settings> {
   try {
     const text = await readFile(SETTINGS_PATH, "utf8");
-    return merge(JSON.parse(text));
+    return mergeSettings(JSON.parse(text));
   } catch {
     return defaultSettings();
   }

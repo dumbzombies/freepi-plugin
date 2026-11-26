@@ -234,3 +234,167 @@ script now exits 1 with an actionable message.
 Gotcha for future cache work: every one of these was invisible to a *serial* test. If you touch
 `run`/`drain`/`writeIndex`, test with two instances and `Promise.all`, and assert on
 `stats().hits`/`savedBytes`, not just the body.
+
+## 2026-11-26 — Hardening pass: real bugs, not style
+
+Adversarial audit against `~/projects/mistral-vibe` and the parent `~/projects/freepi-proxy`. Every
+item below was found by reading code, then proven with a test that fails on the old code.
+
+**Settings menu ReferenceError.** `render()` inside the `ctx.ui.custom` component read
+`currentSettings`, a binding that does not exist in `index.ts` (the file used `effectiveSettings()`).
+`/freepi config` opened a ReferenceError instead of a menu; `tsc --strict` reported TS2304. Fix: take
+one `effectiveSettings()` snapshot before `custom` and render from it — the outer loop reopens the
+menu after each edit, so a live read inside `render()` is unnecessary (and `render` is synchronous).
+Proved by reverting the line: `test/plugin.test.mjs` → "interactive settings menu" fails.
+
+**Ad cycle was fire-and-forget (regression vs. freepi-proxy).** The fork called
+`ctx.upstream.runAdCycle(...)` without `await`. The parent's regression test in
+`test/regressions.test.ts` exists precisely because upstream pauses a turn whose ad cycle has not
+finished with `ads_required`. Fix: `runAdCycle` is `async` and awaited in `send()`; it still never
+throws, so a dead ad endpoint cannot fail a completion. `test/plugin.test.mjs` asserts the stub
+upstream sees `ad-next`, `impression`, then `completions` — reverting to fire-and-forget makes it
+fail.
+
+**Unbounded waits.** `authedFetch` had no timeout (a dead `/me` hung `/freepi quota` forever), and a
+completion that accepted the socket then stalled never ended: a dead upstream fires no `close`, so
+the client-abort path never ran. Now `JSON_TURN_MAX_MS` (10 min) / `STREAM_TURN_MAX_MS` (60 min) via
+`AbortSignal.any([client.signal, AbortSignal.timeout(cap)])`, mapped to a 504; account reads get
+`ACCOUNT_READ_TIMEOUT_MS` (20 s). Distinguish: `client.signal.aborted` means "nobody to answer, stay
+quiet"; a `TimeoutError` means 504.
+
+**Loopback server had no caller check.** It spends credits and has no password. Two real vectors:
+any web page may POST to 127.0.0.1, and DNS rebinding keeps a foreign `Host`. Guard rejects a
+non-loopback `Origin` or `Host` with 403 before any work. Native clients send no `Origin`, so this is
+free for omp/pi/opencode/curl. Gotchas: `URL.hostname` keeps brackets (`[::1]`), and `Origin: null`
+(sandboxed frame, `file://`) must be rejected, not treated as "no origin".
+`test/server-guards.test.mjs` drives it with raw `http.request` for the Host case, because `fetch`
+cannot set a foreign Host.
+
+**Body handling.** A rejected body must be *drained* before the 413 is written (bailing out
+mid-iteration destroys the socket and the client sees ECONNRESET, not the reason), but draining is
+capped so a hostile body cannot hold the connection. Response carries `connection: close`. Invalid
+JSON used to reach upstream and come back as a confusing 502; it is now a 400.
+
+**Cache: two defects in the disk tier.**
+1. `withIndexLock` measured staleness with the injected `now()`. Tests inject a frozen clock, so a
+   dead lock looked fresh forever. Wall clock (`Date.now()`) is the only correct source here: it
+   answers "how long has the *writer* really been gone".
+2. Temp names were `.<pid>.tmp`, so the same process storing one key twice (two identical turns)
+   collided on rename and silently lost the entry; index temp was `index.<pid>.tmp` with the same
+   problem. Now pid + UUID.
+3. `store()` trimmed *after* `writeDisk`, so the index on disk kept entries memory had dropped. Trim
+   first, then persist — and skip the body write entirely if the new entry was itself evicted.
+4. `delete()` unlinked the body immediately, which can delete a copy another process just rewrote
+   under the same key. Bodies are now unlinked by `writeIndex`, only for keys the merge actually
+   drops (expired, or tombstoned at/before the eviction).
+
+**API/host model disagreement.** `/v1/models` filtered `catalog?.models ?? []`, so before the first
+catalog fetch it returned an empty list while the host had already registered seed models. Both
+sides now use `providerModels(catalog, settings)`; a test asserts id-for-id equality, including the
+cold-catalog case.
+
+**Script drift.** `serve.mjs` and `quota.mjs` used `defaultSettings()` while the plugin uses
+`effectiveSettings()` (settings.json overrides env), and `quota.mjs` hard-coded a 20-port probe.
+Both now share `effectiveSettings()` / `PORT_ATTEMPTS`.
+
+Conventions that made this pass possible, worth keeping:
+- `test/plugin.test.mjs` fakes the host (`registerProvider/registerCommand/registerTool/on`) and a
+  stub upstream; it asserts on the wire (`x-session-id`, `x-turn-id`, `x-client-version`,
+  `user-agent`) and on ad ordering. It must close `ensureServer()` in `test.after`, or node:test
+  waits on the listener forever.
+- Body/turn limits are env-tunable (`FREEPI_MAX_BODY_BYTES`, `FREEPI_TURN_TIMEOUT_MS`) so tests do
+  not need 32 MiB fixtures or ten-minute waits — set them **before** importing `src/config.ts`.
+- Do not prove a regression fix by "the test passes". Revert the fix, watch the test fail, restore.
+
+## 2026-11-26 — daemon lifecycle: exit codes, restart race, state ownership
+
+`scripts/serve.mjs` contradicted its own header: it documented "exit 0 when a daemon already
+answers" so runit's `sv start` stays idempotent, then `process.exit(1)` on every bind failure. A
+supervisor therefore restarted a redundant copy forever. Reproduced and fixed with a subprocess
+smoke driver (`FREEPI_PLUGIN_DATA_DIR` + `FREEPI_PLUGIN_PORT` in a temp dir, five cases: bind,
+redundant copy, SIGTERM, foreign listener, double SIGTERM).
+
+Rules the file now holds, each with a failure it removes:
+- **Redundant copy exits 0.** A live daemon of ours on the configured port means "nothing to do",
+  which is what a supervisor needs; anything else (foreign listener, startup error) exits 1.
+- **Bind failure is disambiguated by probing the port, not by reading the state file.** A state file
+  is a claim; only `/healthz` with `service: freepi-plugin` proves a daemon. `health()` throwing
+  `NotOurServer` is the "foreign" signal and fails immediately; a drained predecessor is retried for
+  2.5 s, because `sv restart` starts the replacement before the old listening socket closes.
+- **Only the owner removes the state file.** `removeOwnState()` compares `state.pid` first: during a
+  restart a successor may already have published its own claim, and the dying process must not
+  delete it. The same guard now covers `uncaughtException` **and** `unhandledRejection` — a rejected
+  handler promise does not reach the former under every rejection mode, and a crash that leaves
+  `server.json` behind makes every host refuse its own dead port.
+- **Shutdown is idempotent** (`stopping` flag): a second SIGTERM during close must not re-enter
+  `close()`/`exit`.
+
+## 2026-11-26 — quota.mjs was dead code after the daemon refactor
+
+`node scripts/quota.mjs` failed at import on every invocation:
+
+    SyntaxError: The requested module '../src/config.ts' does not provide an export named 'PORT_ATTEMPTS'
+
+It still imported `ensureServer` (renamed `ensureDaemon`) and `PORT_ATTEMPTS` (deleted when the
+daemon took over port selection). Rewritten: read `server.json` → `DaemonClient.quota(token)` for the
+live process (the only one with real cache counters); without a daemon, `quotaView(createCtx(...), token)`
+in-process. No port probing, ever — probing would report a stranger's numbers.
+
+Lesson: scripts are not covered by `npm test`, so a refactor that renames imports breaks them
+silently. Any rename of an export in `src/` must be `grep`'d across `scripts/` too; the only proof is
+running the script.
+
+## 2026-11-26 — what was worth copying from `~/projects/mistral-vibe`
+
+The vibe daemon is the reference for this one; three of its rules were missing here:
+- `clearState(pid)` compares the recorded pid before unlinking (adopted above).
+- Separate `uncaughtException` / `unhandledRejection` handlers, both clearing state (adopted above).
+- Bind-conflict handling distinguishes "another service" from "our own daemon" by service name and
+  either steps to the next port or exits 0.
+
+Deliberately **not** copied: vibe's port stepping (`PORT..PORT+9`). Its clients read the state file,
+so a stepped port stays consistent; here opencode's provider block is a static `baseURL` generated
+from settings and hosts share one fixed URL, so stepping would leave a host talking to the wrong
+listener — exactly what `startServer`'s "no probing, hard error" comment protects. A taken port is
+still an operator decision (change `settings.port`, regenerate the provider block).
+
+## 2026-11-26 — port drift would have produced a second daemon
+
+Caught while tracing the restart path, not by a failing test: `serve.mjs` only asked "is the port I
+want free?", never "is a daemon of ours already running somewhere else?". Change `settings.port` while
+a daemon is up and a second daemon binds — two upstream sessions against a limit of four and two
+caches contending on one index lock, the exact failure the single-daemon design exists to prevent.
+Now the first question at startup is `existingDaemon()`: read `server.json`, probe that port, exit 0
+naming the live pid (and saying it is not the configured port). A live daemon wins over the setting;
+moving ports requires stopping the old one.
+
+The health document's `settings.port` is mutable via `POST /settings`, so it is *not* the
+authoritative address — the port the state file published is. Predecessor output uses that.
+
+## 2026-11-26 — Loopback audit vs mistral-vibe: retry-after passthrough
+
+Audited against the mistral-vibe contract (spawn safety, port ownership, liveness purity,
+failure classification, retry discipline). Everything except one item was already in place;
+probe evidence recorded here so a future audit does not redo it:
+
+- `resolveRuntime()` PATH-scans bun/node with `FREEPI_PLUGIN_RUNTIME` override and strips
+  `OMP_*` env (spawn-chain safe); `ensureDaemon` adopts only by `service: freepi-plugin` in
+  `/healthz`, never "something answered"; exact port 8473, no probing; healthz touches no
+  network (measured 40 ms with the catalog endpoint hanging).
+- Failure classification probe (mock upstream): no token → `401 no_token` with **zero**
+  upstream calls; 429 and 500 pass through status-for-status and are never cached (repeats
+  re-fetch).
+- Session-rotation replay aborts with the client: `res.once("close")` aborts the shared
+  signal, and the second (replay) send carries it, so a hung-up client never leaves a billed
+  upstream request open (probed: exactly 2 completion POSTs, stalled replay aborted).
+- **Fixed defect:** a 429's `retry-after` was dropped on the wire. `replayed()` in state.ts
+  preserved it in the Response, but `CacheRun`'s miss shape carried only
+  `{status, ctype, stream}`, and the miss path wrote just content-type/cache-control — so the
+  hint that makes a host back off never reached it. Fix: `CacheSource.headers` /
+  `CacheRun.headers` (undefined-safe) → spread into the miss `writeHead`. Hits never need it
+  (only `ok` responses are cached). Regression: `test/server-guards.test.mjs` "a 429 keeps
+  its retry-after" — fails on old code, 55/55 pass with it.
+- Environment evidence: historical `server.json.log` still shows the pre-fix
+  `process.execPath` spawn-chain era (`Working...`, failed extension loads). Current daemon
+  `/proc/<pid>/cmdline` is `node scripts/serve.mjs`; that log is the audit trail, not a live
+  symptom. mistral-vibe answers 8790, freepi 8473, one state file each — coexistence holds.

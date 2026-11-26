@@ -4,9 +4,10 @@
 // server that preserves free-pi's ad cycle, session rotation and caching.
 
 import { deviceLogin, loadToken, tokenExpiry } from "./token.ts";
-import { quotaView } from "./state.ts";
+import type { QuotaView } from "./state.ts";
+import type { Daemon } from "./runtime.ts";
 import { formatCredits, formatDuration, renderQuota } from "./format.ts";
-import { applySettings, effectiveSettings, ensureServer } from "./runtime.ts";
+import { effectiveSettings, ensureDaemon, saveAndApply } from "./runtime.ts";
 import type { Catalog } from "./upstream.ts";
 import { providerModels } from "./models.ts";
 import {
@@ -148,19 +149,43 @@ function hostModels(catalog: Catalog | null, settings: Settings): ProviderModel[
   }));
 }
 
+/** Quota for a token, from the daemon (which owns the account reads). */
+async function quotaOrUnavailable(daemon: Daemon, token: string): Promise<QuotaView> {
+  const view = await daemon.client.quota(token);
+  if (view) return view;
+  return {
+    ok: false,
+    error: "daemon unavailable",
+    handle: null,
+    tier: null,
+    quota: { allowance_credits: 0, remaining_credits_today: 0, used_credits_today: 0, remaining_pct: null, refill_in_ms: null, request_count_today: 0, prompt_tokens_today: 0, completion_tokens_today: 0, streak_days: 0 },
+    cache: { hits: 0, misses: 0, savedBytes: 0 },
+  };
+}
+
+/** The account handle for nicer login output; never fail a login over it. */
+async function quotaHandle(daemon: Daemon, token: string): Promise<{ handle?: string } | null> {
+  const view = await daemon.client.quota(token).catch(() => null);
+  return view?.handle ? { handle: view.handle } : null;
+}
+
 // ---------- extension ----------
 
 export default async function freepiPlugin(pi: PiApi): Promise<void> {
-  const running = await ensureServer();
+  // Every host is a client of the one daemon. Asking it for health also warms
+  // the catalog, so the provider can be registered with real model ids.
+  const daemon = await ensureDaemon();
   const settings = await effectiveSettings();
-  await running.ctx.upstream.refreshCatalog();
+  // The daemon waits for its first catalog fetch on this route, so registration
+  // sees real model ids instead of seeds that /v1/models would contradict.
+  const catalog = await daemon.client.catalog().catch(() => null);
 
   pi.registerProvider("freepi", {
     name: "Free Pi",
-    baseUrl: running.url,
+    baseUrl: daemon.url,
     api: "openai-completions",
     apiKey: "freepi",
-    models: hostModels(running.ctx.upstream.catalog, settings),
+    models: hostModels(catalog, settings),
     oauth: {
       name: "Free Pi (GitHub)",
       async login(callbacks: OAuthCallbacks): Promise<OAuthCredentials> {
@@ -185,7 +210,7 @@ export default async function freepiPlugin(pi: PiApi): Promise<void> {
         });
         // Record the handle for nicer quota output; never fail login over it.
         try {
-          const me = await running.ctx.upstream.me(token);
+          const me = await quotaHandle(daemon, token);
           handle = me?.handle ?? null;
         } catch { /* ignore */ }
         return {
@@ -214,24 +239,24 @@ export default async function freepiPlugin(pi: PiApi): Promise<void> {
       ctx.ui.notify("free-pi: not logged in. Run /login freepi (or `omp login freepi`).", "warning");
       return;
     }
-    const view = await quotaView(running.ctx, token);
+    const view = await quotaOrUnavailable(daemon, token);
     ctx.ui.notify(renderQuota(view), view.ok ? "info" : "warning");
   };
 
   /** One-screen account/plugin status. Quota detail lives in /freepi quota. */
   const status = async (ctx: CommandCtx): Promise<void> => {
     const token = await loadToken();
-    const catalog = running.ctx.upstream.catalog;
+    const catalog = await daemon.client.catalog().catch(() => null);
     const active = await effectiveSettings();
     const models = hostModels(catalog, active);
     const free = (catalog?.models ?? []).filter((m) => m.free && !m.unavailable).length;
-    const lines = [`free-pi server: ${running.url}`, `Models: ${models.length} (${free} free)`];
+    const lines = [`free-pi server: ${daemon.url}`, `Models: ${models.length} (${free} free)`];
     if (!token) {
       lines.push("Login: missing — run /login freepi or `omp login freepi`.");
       ctx.ui.notify(lines.join("\n"), "warning");
       return;
     }
-    const view = await quotaView(running.ctx, token);
+    const view = await quotaOrUnavailable(daemon, token);
     const head = ["Login: ok", view.handle ? `@${view.handle}` : null, view.tier].filter(Boolean).join(" · ");
     lines.push(head);
     if (view.ok) {
@@ -245,7 +270,7 @@ export default async function freepiPlugin(pi: PiApi): Promise<void> {
 
   const modelList = async (ctx: CommandCtx): Promise<void> => {
     const active = await effectiveSettings();
-    const catalog = running.ctx.upstream.catalog;
+    const catalog = await daemon.client.catalog().catch(() => null);
     const models = hostModels(catalog, active);
     const detail = models.slice(0, 40).map((m) => {
       const raw = catalog?.models.find((c) => c.id === m.id);
@@ -281,6 +306,9 @@ export default async function freepiPlugin(pi: PiApi): Promise<void> {
 
   const selectSetting = async (ctx: CommandCtx): Promise<string | null> => {
     if (!ctx.ui.custom) return null;
+    // Snapshot for the synchronous renderer: the outer loop re-opens this menu
+    // after every edit, so values refresh without a live read inside render().
+    const shown = await effectiveSettings();
     return await ctx.ui.custom<string | null>((tui, theme, _kb, done) => {
       const fg = (color: string, text: string) => theme.fg ? theme.fg(color, text) : text;
       const bold = (text: string) => theme.bold ? theme.bold(text) : text;
@@ -315,7 +343,7 @@ export default async function freepiPlugin(pi: PiApi): Promise<void> {
             for (let i = start; i < end; i++) {
               const key = items[i];
               const active = i === cursor;
-              const value = formatValue(key, currentSettings ?? defaultSettings());
+              const value = formatValue(key, shown);
               const suffix = key.restart ? fg("dim", "  (restart)") : "";
               const prefix = active ? fg("accent", "> ") : "  ";
               const label = active ? fg("accent", key.path) : fg("text", key.path);
@@ -374,7 +402,7 @@ export default async function freepiPlugin(pi: PiApi): Promise<void> {
         return;
       }
       await saveSettings(next);
-      applySettings(next);
+      await saveAndApply(next, daemon);
       ctx.ui.notify(`${key.path} = ${formatValue(key, next)}${key.restart ? " Restart omp to apply." : ""}`, "info");
       return;
     }
@@ -392,7 +420,7 @@ export default async function freepiPlugin(pi: PiApi): Promise<void> {
       return;
     }
     await saveSettings(next);
-    applySettings(next);
+    await saveAndApply(next, daemon);
     ctx.ui.notify(`${key.path} = ${formatValue(key, next)}${key.restart ? " Restart omp to apply." : ""}`, "info");
   };
 
@@ -438,7 +466,7 @@ export default async function freepiPlugin(pi: PiApi): Promise<void> {
     }
     if (action === "reset") {
       const next = await resetSettings();
-      applySettings(next);
+      await saveAndApply(next, daemon);
       ctx.ui.notify("free-pi settings reset to defaults. Restart omp for port/baseUrl/model changes.", "info");
       return;
     }
@@ -472,7 +500,7 @@ export default async function freepiPlugin(pi: PiApi): Promise<void> {
         return;
       }
       await saveSettings(next);
-      applySettings(next);
+      await saveAndApply(next, daemon);
       const note = key.restart ? " Restart omp to apply." : "";
       ctx.ui.notify(`${key.path} = ${formatValue(key, next)}${note}`, "info");
       return;
@@ -513,11 +541,12 @@ export default async function freepiPlugin(pi: PiApi): Promise<void> {
         return;
       }
       if (sub === "server") {
-        const cache = running.ctx.cache.stats();
-        const prompt = running.ctx.promptCache.stats();
+        const health = (await daemon.client.health()) ?? daemon.health;
+        const cache = health.cache;
+        const prompt = health.promptCache;
         const pct = (n: number) => `${Math.round(n * 1000) / 10}%`;
         ctx.ui.notify(
-          `free-pi server: ${running.url}\n` +
+          `free-pi server: ${daemon.url}\n` +
             `Response cache: ${cache.entries} entries (${Math.round(cache.bytes / 1024)} KiB), ` +
             `${cache.hits} hits / ${cache.misses} misses (${pct(cache.hitRate)}), ` +
             `${Math.round(cache.savedBytes / 1024)} KiB served locally\n` +
@@ -548,7 +577,7 @@ export default async function freepiPlugin(pi: PiApi): Promise<void> {
       if (!token) {
         return { content: [{ type: "text", text: "Not logged in to free-pi. Run /login freepi." }] };
       }
-      const view = await quotaView(running.ctx, token);
+      const view = await quotaOrUnavailable(daemon, token);
       return { content: [{ type: "text", text: renderQuota(view) }] };
     },
   });

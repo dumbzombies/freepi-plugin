@@ -56,24 +56,6 @@ export function tokenExpiry(token: string): number | null {
   }
 }
 
-// ---------- token validation ----------
-
-/** GET /me with the JWT. */
-export async function checkToken(token: string): Promise<{ ok: true; handle?: string } | { ok: false; code: "rejected" | "unknown" }> {
-  try {
-    const res = await fetch(new URL("/me", BASE_URL), {
-      headers: { authorization: `Bearer ${token}`, "user-agent": UA },
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (res.status === 401) return { ok: false, code: "rejected" };
-    if (!res.ok) return { ok: false, code: "unknown" };
-    const body = (await res.json().catch(() => ({}))) as { handle?: unknown };
-    return { ok: true, handle: typeof body.handle === "string" ? body.handle : undefined };
-  } catch {
-    return { ok: false, code: "unknown" };
-  }
-}
-
 // ---------- device flow (same endpoints as the CLI) ----------
 
 export async function startDeviceFlow(): Promise<DeviceFlow> {

@@ -4,7 +4,7 @@
 
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { SESSION_ID_PATH, CREDITS_PER_USD } from "./config.ts";
+import { SESSION_ID_PATH } from "./config.ts";
 import type { Upstream, MeStats } from "./upstream.ts";
 import type { ResponseCache, CacheStats } from "./cache.ts";
 import { PromptCacheMeter, type PromptCacheStats } from "./telemetry.ts";
@@ -85,6 +85,9 @@ function replayed(res: Response, body: string): Response {
   const headers = new Headers();
   const ctype = res.headers.get("content-type");
   if (ctype) headers.set("content-type", ctype);
+  // A 429/503 passthrough must keep its hint, or the host retries immediately.
+  const retry = res.headers.get("retry-after");
+  if (retry) headers.set("retry-after", retry);
   return new Response(body, { status: res.status, statusText: res.statusText, headers });
 }
 
@@ -96,12 +99,14 @@ export async function completeWithSessionRetry(
   body: string,
   signal: AbortSignal,
 ): Promise<SessionCompletion> {
-  const send = (sessionId: string): Promise<Response> => {
+  const send = async (sessionId: string): Promise<Response> => {
     const turnId = crypto.randomUUID();
     const gravity = ctx.gravityContext?.(jwt);
-    // The ad cycle must run for this turn id on this session, or upstream
-    // pauses the completion with ads_required.
-    ctx.upstream.runAdCycle(jwt, sessionId, turnId, gravity);
+    // The ad cycle must *finish* for this turn id before the completion goes
+    // out: upstream links a completion to the turn whose ad cycle ran, and
+    // pauses a turn without one with `ads_required`. Fire-and-forget raced
+    // that check under any real network latency.
+    await ctx.upstream.runAdCycle(jwt, sessionId, turnId, gravity);
     return ctx.upstream.completions(jwt, body, signal, { sessionId, turnId, gravityContext: gravity });
   };
 
@@ -185,5 +190,4 @@ export async function quotaView(ctx: Ctx, jwt: string): Promise<QuotaView> {
   };
 }
 
-export { CREDITS_PER_USD };
 export type { MeStats };

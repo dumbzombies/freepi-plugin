@@ -21,11 +21,12 @@ export const FALLBACK_CLIENT_VERSION = "0.6.19";
 /** Catalog refresh cadence while the plugin server is alive. */
 export const CATALOG_REFRESH_MS = 10 * 60 * 1000;
 
-/** Days of session id reuse before the id is rotated anyway. */
-export const HISTORY_DAYS = 14;
-
-/** Server peg: $1.125 daily cap = 15,000 credits → 1 credit = $0.000075. */
-export const CREDITS_PER_USD = 15_000 / 1.125;
+/** A completion turn that never produces a byte must not park a host forever.
+ * Streaming turns legitimately run long, so the two caps differ. */
+export const JSON_TURN_MAX_MS = Number(process.env.FREEPI_TURN_TIMEOUT_MS || 600_000);
+export const STREAM_TURN_MAX_MS = Number(process.env.FREEPI_STREAM_TIMEOUT_MS || 3_600_000);
+/** Bounds the cheap account reads (/me, /me/stats) used by quota. */
+export const ACCOUNT_READ_TIMEOUT_MS = 20_000;
 
 /** Local instant estimate: credits per token at 1x multiplier. */
 export const EST_CREDITS_PER_TOKEN = 0.00222;
@@ -43,6 +44,16 @@ export const CACHE_MAX_BYTES = Number(process.env.FREEPI_CACHE_MAX_BYTES || 32 *
 export const CACHE_DIR =
   process.env.FREEPI_CACHE_DIR === "off" ? null : process.env.FREEPI_CACHE_DIR || join(DATA_DIR, "cache");
 
-/** Preferred port; the server probes upward when it is taken. */
+/** Preferred port; the daemon owns exactly this port (no upward probing, or a
+ * host with a fixed baseURL would be pointed at the wrong server). */
 export const PREFERRED_PORT = Number(process.env.FREEPI_PLUGIN_PORT || 8473);
-export const PORT_ATTEMPTS = 20;
+
+/** Written by the daemon on startup: `{port, pid, startedAt, service}`. Every
+ * plugin reads it to find the one running server instead of probing ports. */
+export const SERVER_STATE_PATH = join(DATA_DIR, "server.json");
+
+/** How long a client waits for a freshly spawned daemon to answer /healthz. */
+export const SPAWN_TIMEOUT_MS = Number(process.env.FREEPI_SPAWN_TIMEOUT_MS || 15_000);
+
+/** How many concurrent-session slots free-pi allows; surfaced in diagnostics. */
+export const SERVICE = "freepi-plugin";

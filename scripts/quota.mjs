@@ -3,14 +3,17 @@
 //
 //   node scripts/quota.mjs
 //
-// Prefers the running loopback service, which is the only process that has real
-// cache counters; without it, a throwaway server answers the same question.
+// Asks the running daemon, which is the only process with real cache counters.
+// Port comes from server.json — never probed, or this would report a stranger's
+// numbers. Without a daemon it reads quota in-process, binding nothing.
 
 import { loadToken } from "../src/token.ts";
 import { quotaView } from "../src/state.ts";
 import { renderQuota } from "../src/format.ts";
-import { ensureServer } from "../src/runtime.ts";
-import { defaultSettings } from "../src/settings.ts";
+import { effectiveSettings } from "../src/runtime.ts";
+import { DaemonClient, readServerState } from "../src/api.ts";
+import { SERVER_STATE_PATH } from "../src/config.ts";
+import { createCtx } from "../src/server.ts";
 
 const token = await loadToken();
 if (!token) {
@@ -18,31 +21,13 @@ if (!token) {
   process.exit(1);
 }
 
-/** Ask an already-running plugin server, if one holds the port range. */
-async function fromService() {
-  const { port: base } = defaultSettings();
-  for (let port = base; port < base + 20; port++) {
-    try {
-      const res = await fetch(`http://127.0.0.1:${port}/v1/quota`, {
-        headers: { authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(5_000),
-      });
-      if (res.ok) return await res.json();
-    } catch {
-      continue;
-    }
+async function view() {
+  const state = await readServerState(SERVER_STATE_PATH);
+  if (state) {
+    const live = await new DaemonClient(state.port).quota(token).catch(() => null);
+    if (live) return live;
   }
-  return null;
+  return quotaView(createCtx(await effectiveSettings()), token);
 }
 
-const view = await fromService().then(async (live) => {
-  if (live) return live;
-  const running = await ensureServer();
-  try {
-    return await quotaView(running.ctx, token);
-  } finally {
-    await running.close();
-  }
-});
-
-process.stdout.write(renderQuota(view) + "\n");
+process.stdout.write(renderQuota(await view()) + "\n");

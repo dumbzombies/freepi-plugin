@@ -32,6 +32,7 @@ export type CacheRun =
       hit: false;
       status: number;
       ctype: string;
+      headers?: Record<string, string>;
       stream: ReadableStream<Uint8Array>;
       done: Promise<CachedPayload | null>;
     };
@@ -58,6 +59,8 @@ export interface CacheSource {
   ctype: string;
   upstream: Response;
   cacheable: boolean;
+  /** Client-relevant response hints (retry-after) to pass through on a miss. */
+  headers?: Record<string, string>;
 }
 
 interface DiskIndex {
@@ -66,6 +69,8 @@ interface DiskIndex {
 }
 
 const HASH_PREFIX = "v2\n";
+/** How long a cache index lock may be held before another process breaks it. */
+const LOCK_TIMEOUT_MS = 5_000;
 
 /** Sort object keys so hosts emitting the same request in a different field
  * order hash identically. Native JSON.stringify of this copy measures ~25%
@@ -250,12 +255,12 @@ export class ResponseCache {
     if (!body) {
       const payload: CachedPayload = { status, ctype, body: new Uint8Array(0) };
       settle(payload);
-      return { hit: false, status, ctype, stream: emptyStream(), done };
+      return { hit: false, status, ctype, headers: src.headers, stream: emptyStream(), done };
     }
 
     const [stream, drain] = body.tee();
     void this.drain(key, drain, src, caching, opts?.onPayload).then(settle, () => settle(null));
-    return { hit: false, status, ctype, stream, done };
+    return { hit: false, status, ctype, headers: src.headers, stream, done };
   }
 
   private async drain(
@@ -331,14 +336,18 @@ export class ResponseCache {
     this.bytes += payload.body.byteLength;
     this.status.set(key, payload.status);
     this.ctype.set(key, payload.ctype);
-    // Bodies are part of the shared tier: a caller that awaited `done` can
-    // assume another process sees the entry.
-    if (this.dir) await this.writeDisk(key, payload).catch(() => undefined);
+    // Trim *before* persisting, so the index write reflects the final set and
+    // can retire the bodies of what this store evicted. Trimming afterwards
+    // left the index (and the disk tier) holding entries memory had dropped.
     while (this.entries.size > this.maxEntries || this.bytes > this.maxBytes) {
       const oldest = this.entries.keys().next();
       if (oldest.done) break;
       this.delete(oldest.value);
     }
+    // Bodies are part of the shared tier: a caller that awaited `done` can
+    // assume another process sees the entry. A payload larger than the whole
+    // cap is trimmed away above; writing it would orphan a body no index names.
+    if (this.dir && this.entries.has(key)) await this.writeDisk(key, payload).catch(() => undefined);
   }
 
   private evictExpired(): void {
@@ -351,12 +360,18 @@ export class ResponseCache {
   private delete(key: string): void {
     const entry = this.entries.get(key);
     if (!entry) return;
-    this.removed.set(key, this.now());
+    // Tombstones exist to keep a *disk* merge from resurrecting what memory
+    // evicted. With no disk tier there is nothing to merge, and recording them
+    // grew this map once per eviction — unbounded for a long-lived session.
+    if (this.dir) this.removed.set(key, this.now());
     this.bytes -= entry.size;
     this.entries.delete(key);
     this.status.delete(key);
     this.ctype.delete(key);
-    if (this.dir) void unlink(this.bodyPath(key)).catch(() => undefined);
+    // No unlink here: the body path is shared, and another process may have just
+    // rewritten this key. writeIndex() removes the body only for index entries
+    // the merge actually drops (expired, or tombstoned at or before the
+    // eviction), so a fresh copy is never taken out from under its writer.
   }
 
   // ---------- disk tier ----------
@@ -399,7 +414,10 @@ export class ResponseCache {
 
   private async writeDisk(key: string, payload: CachedPayload): Promise<void> {
     const dir = this.dir as string;
-    const tmp = join(dir, `${key}.${process.pid}.tmp`);
+    // Unique per write: the same process can store the same key twice at once
+    // (two identical turns), and a shared `.<pid>.tmp` name made the second
+    // rename fail, silently losing the entry.
+    const tmp = join(dir, `${key}.${process.pid}.${crypto.randomUUID()}.tmp`);
     await writeFile(tmp, payload.body);
     await rename(tmp, this.bodyPath(key));
     await this.withIndexLock(() => this.writeIndex());
@@ -408,10 +426,13 @@ export class ResponseCache {
   /** Serialize index rewrites across instances *and* processes: the merge is
    * read-modify-write, so two cycles running at once each persist the base they
    * read and drop the other's key. A per-instance promise chain is not enough —
-   * omp's in-process server and the opencode service are different processes. */
+   * omp's in-process server and the opencode service are different processes.
+   *
+   * Lock age is measured against the wall clock, never the injected `now`:
+   * staleness must reflect how long a crashed writer has really been gone. */
   private async withIndexLock<T>(fn: () => Promise<T>): Promise<T> {
     const lock = join(this.dir as string, "index.lock");
-    const deadline = this.now() + 5_000;
+    const deadline = Date.now() + LOCK_TIMEOUT_MS;
     let held = false;
     while (!held) {
       try {
@@ -420,11 +441,11 @@ export class ResponseCache {
       } catch {
         // Stale lock from a crashed writer must not block the tier forever.
         try {
-          if (this.now() - (await stat(lock)).mtimeMs > 5_000) await unlink(lock);
+          if (Date.now() - (await stat(lock)).mtimeMs > LOCK_TIMEOUT_MS) await unlink(lock);
         } catch {
           // Lock vanished between attempts: retry immediately.
         }
-        if (this.now() > deadline) break;
+        if (Date.now() > deadline) break;
         const { promise, resolve } = Promise.withResolvers<void>();
         setTimeout(resolve, 5);
         await promise;
@@ -443,6 +464,8 @@ export class ResponseCache {
     // opencode service both use it). Merge what is on disk so neither writer
     // drops the other's entries.
     const entries: DiskIndex["entries"] = {};
+    /** Bodies whose index entry this merge drops: the only safe things to unlink. */
+    const dropped: string[] = [];
     try {
       const disk = JSON.parse(await readFile(this.indexPath, "utf8")) as DiskIndex;
       if (disk.version === 1 && disk.entries) {
@@ -451,8 +474,15 @@ export class ResponseCache {
           // Drop only the copy this process evicted; anything written after
           // that eviction is newer and must survive the merge.
           const evictedAt = this.removed.get(key);
-          if (evictedAt !== undefined && meta.createdAt <= evictedAt) continue;
-          if (now - meta.createdAt <= this.ttlMs) entries[key] = meta;
+          if (evictedAt !== undefined && meta.createdAt <= evictedAt) {
+            dropped.push(key);
+            continue;
+          }
+          if (now - meta.createdAt > this.ttlMs) {
+            dropped.push(key);
+            continue;
+          }
+          entries[key] = meta;
         }
       }
     } catch {
@@ -470,9 +500,14 @@ export class ResponseCache {
       };
     }
     // Unique temp name: two writers must not rename over the same file.
-    const tmp = join(dir, `index.${process.pid}.tmp`);
+    const tmp = join(dir, `index.${process.pid}.${crypto.randomUUID()}.tmp`);
     await writeFile(tmp, JSON.stringify({ version: 1, entries } satisfies DiskIndex));
     await rename(tmp, this.indexPath);
+    // Now that the index no longer references them, the bodies are unreachable.
+    for (const key of dropped) {
+      if (entries[key]) continue; // re-stored here in the same pass
+      await unlink(this.bodyPath(key)).catch(() => undefined);
+    }
     // Disk now reflects this process's evictions; keeping them would make the
     // set grow without bound and outlive its meaning.
     this.removed.clear();

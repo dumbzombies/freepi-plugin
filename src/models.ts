@@ -38,7 +38,13 @@ export function providerModels(catalog: Catalog | null, settings: Settings): Neu
     maxTokens: settings.models.maxTokens,
   });
   if (available.length > 0) return available.map(map);
-  // Every fallback model is in the free bucket, so models.freeOnly keeps them all.
+  // A catalog that loaded but filtered down to nothing means the user asked for
+  // exactly that (every model hidden, or freeOnly against a paid catalog).
+  // Substituting the seed list here silently resurrected models the settings
+  // excluded, which made `models.hidden` look broken.
+  if (catalog && catalog.models.length > 0) return [];
+  // No catalog at all: the seeds are the only information available. They are
+  // still subject to `hidden`, for the same reason.
   return FALLBACK_IDS
     .filter(([id]) => !settings.models.hidden.includes(id))
     .map(([id, name]) => ({

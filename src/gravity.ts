@@ -95,11 +95,15 @@ export function startGravityPixel(jwt: string): () => string | undefined {
 
   let sdk: GravitySdk | null = null;
   let pixel: GravityPixel | undefined;
+  let gravityContext: GravitySdk["gravityContext"] | undefined;
   void (async () => {
     try {
-      sdk = await loadSdk();
-      if (!sdk?.gravityPixel || !sdk?.gravityContext) return;
-      pixel = sdk.gravityPixel({ pixelId: GRAVITY_PIXEL_ID, appName: "free-pi", storageDir });
+      const loaded = await loadSdk();
+      const makeContext = loaded?.gravityContext;
+      if (!loaded?.gravityPixel || !makeContext) return;
+      sdk = loaded;
+      gravityContext = makeContext;
+      pixel = loaded.gravityPixel({ pixelId: GRAVITY_PIXEL_ID, appName: "free-pi", storageDir });
       const stopWatching = dropPixelSignalHandlers();
       try { await pixel.start(); } finally { stopWatching(); }
     } catch { pixel = undefined; }
@@ -108,8 +112,8 @@ export function startGravityPixel(jwt: string): () => string | undefined {
   return () => {
     try {
       const sessionId = pixel?.getSessionId?.();
-      if (!sdk || !pixel || !sessionId) return undefined;
-      const ctx = sdk.gravityContext({
+      if (!sdk || !gravityContext || !pixel || !sessionId) return undefined;
+      const ctx = gravityContext({
         sessionId,
         user: { userId: userHash, gruid: pixel.getVisitorId?.(), grclid: pixel.getClickId?.(), graid: pixel.getGraid?.() },
       });

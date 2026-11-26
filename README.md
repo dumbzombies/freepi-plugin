@@ -17,9 +17,10 @@ Model metadata mirrors `free-pi-cli` 0.6.25: every catalog model is registered w
 context window, 32,768 max output tokens, thinking enabled, and `supportsDeveloperRole: false`.
 The plugin does not invent per-model limits from other catalogs.
 
-There is no dashboard, MCP server, or Anthropic bridge. The plugin starts an in-process loopback server
-(`127.0.0.1`, port 8473+) that implements `POST /v1/chat/completions`, `GET /v1/models`, `GET /v1/quota`,
-and `GET /healthz`; the provider points at it.
+There is no dashboard, MCP server, or Anthropic bridge. One daemon per user (`scripts/serve.mjs`,
+spawned by the first host that needs it) owns the loopback port and publishes it in
+`~/.freepi-plugin/server.json`; every host is a client of it. It implements `POST /v1/chat/completions`,
+`GET /v1/models`, `GET /v1/quota`, and `GET /healthz`.
 
 ## Install
 
@@ -130,7 +131,7 @@ Settings override environment defaults. `cache.*` and `ads.gravity` apply immedi
 |Key|Default|Meaning|
 |---|---|---|
 |`baseUrl`|`https://api.freepi.ai`|Upstream base URL|
-|`port`|`8473`|Preferred loopback port; probes upward|
+|`port`|`8473`|Exact loopback port the daemon owns; no probing|
 |`cache.enabled`|`true`|Exact-response cache (memory + disk)|
 |`cache.ttlMs`|`86400000`|Cache entry lifetime (24 h)|
 |`cache.maxEntries`|`300`|Cached response count cap|
@@ -146,12 +147,15 @@ Environment variables below seed those defaults:
 
 |Variable|Default|Meaning|
 |---|---|---|
-|`FREEPI_PLUGIN_PORT`|`8473`|First loopback port tried; the next 19 are probed|
+|`FREEPI_PLUGIN_PORT`|`8473`|Exact loopback port the daemon owns (no upward probing)|
 |`FREEPI_PLUGIN_DATA_DIR`|`~/.freepi-plugin`|Token, stable session id, learned client version|
 |`FREEPI_CACHE`|`1`|`0` disables the exact-response cache|
 |`FREEPI_CACHE_DIR`|`~/.freepi-plugin/cache`|Disk tier shared by every host; `off` keeps memory only|
-|`FREEPI_CACHE_TTL_MS`|`3600000`|Cache entry lifetime|
+|`FREEPI_CACHE_TTL_MS`|`86400000`|Default cache entry lifetime (24 h)|
 |`FREEPI_BASE_URL`|`https://api.freepi.ai`|Upstream base (dev/testing)|
+|`FREEPI_TURN_TIMEOUT_MS`|`600000`|Deadline for a non-streaming turn (504 after)|
+|`FREEPI_STREAM_TIMEOUT_MS`|`3600000`|Deadline for a streaming turn|
+|`FREEPI_MAX_BODY_BYTES`|`33554432`|Largest accepted request body (413 above)|
 |`FREEPI_NO_GRAVITY_PIXEL`|unset|`1` skips the optional Gravity attribution pixel|
 
 ## Caching
@@ -189,11 +193,19 @@ Effects on the response cache: disabled with `FREEPI_CACHE=0`; disk tier off wit
 
 ## Safety notes
 
-- The server binds loopback only. It has no bearer gate of its own; the provider sends the free-pi JWT,
-  and requests without one fall back to the plugin token file.
-- Ad and impression reporting is never bypassed or spoofed; the ad cycle runs for every upstream turn,
-  exactly as in `freepi-proxy`.
-- Errors pass through unchanged. Spent-session retries happen once, on a fresh session id.
+- The server binds loopback only, and refuses any request whose `Origin` is not a loopback name or
+  whose `Host` is not loopback (a page in a browser, or a DNS-rebinding name pointed at 127.0.0.1).
+  Native clients send no `Origin`, so hosts and curl are unaffected.
+- It has no bearer gate of its own; the provider sends the free-pi JWT, and requests without one fall
+  back to the plugin token file.
+- Request bodies over 32 MiB are rejected with a readable 413 (the body is drained first, so the
+  response lands instead of destroying the socket); invalid JSON is a 400 before upstream is touched.
+- A turn that never answers is cut off — 10 min for JSON, 60 min for streams — and reported as a 504
+  rather than hanging the host.
+- Ad and impression reporting is never bypassed or spoofed; the ad cycle is awaited for every upstream
+  turn, exactly as in `freepi-proxy`.
+- Errors pass through unchanged (including `retry-after`). Spent-session retries happen once, on a
+  fresh session id; concurrent-session and other errors are never retried.
 
 ## Context and free/paid probes
 
@@ -242,6 +254,17 @@ Observed on 2026-11-21:
 ```sh
 npm test    # node --test, no credentials needed, no credits spent
 ```
+
+54 tests, all against local stubs — no network, no credits:
+
+|File|Pins|
+|---|---|
+|`test/plugin.test.mjs`|The extension as a host sees it: provider shape, `/freepi` commands, the interactive settings menu, completions, the `freepi_quota` tool, oauth refresh, and that a real turn runs the ad cycle *before* the completion|
+|`test/session.test.mjs`|Spent-session rotation and one-shot replay; other errors pass through with `retry-after` intact|
+|`test/server.test.mjs`, `server-auth.test.mjs`, `server-stream.test.mjs`|Health/models/401 gates, placeholder-apiKey fallback, dead-stream termination|
+|`test/server-guards.test.mjs`|Foreign `Origin`/`Host` refusal, 413 with a readable body, 400 on bad JSON, 504 on a stalled upstream|
+|`test/settings.test.mjs`|Defaults, validation, round-trip, model filters|
+|`test/cache*.test.mjs`|Key normalization, TTL, scope isolation, single-flight, cross-process merge, tombstones, lock staleness, body cleanup|
 
 ## License
 
