@@ -444,3 +444,49 @@ probe evidence recorded here so a future audit does not redo it:
   and credit-billed; premium ids (`deepseek-v4-pro`) return `model_requires_credits`. A malformed
   `task.agentModelOverrides` write (object nested under `value`, stale `@worker` keys) makes EVERY
   spawn die with "No model selected" — write the flat map `{"task":"mistral-vibe/zai-glm-5-3",…}`.
+
+## 2026-11-27 — live verification on the hostinger box (2.25.152.34)
+
+- **freepi-hermes-plugin runs for real** inside the `hermes` Docker container
+  (Hermes v0.23.1, `HERMES_HOME=/opt/data`, plugin dir `/opt/data/plugins/<name>`).
+  `hermes -z "…" -m freepi/deepseek-v4.1-flash` returns a completion, and
+  `hermes freepi quota` prints live credits. `hermes plugins validate <dir>`
+  passes. Facts worth keeping:
+  - `hermes plugins install <path>` treats a local path as a GitHub repo; for a
+    self-cloned dir the supported path is to drop it in `/opt/data/plugins/`
+    (hermes scans that dir and enables it; `plugins adopt` needs a git origin).
+  - **Permissions matter**: a dir with mode 700 (or files owned by a foreign uid)
+    fails validation with "not a directory" or a manifest read error. `chmod -R
+    a+rX` on the plugin dir fixes both.
+  - Two dirs declaring the same manifest `name` produce duplicate rows; a
+    generated shim also lives under `plugins/model-providers/<name>`.
+- **opencode on that host is v2.3.0, not the 0.7-era build** the plugin was
+  written against. Verified contract, from opencode's own debug log:
+  - Plugins are loaded from `~/.config/opencode/plugins/` AND from the `plugin`
+    array. A bare file path in `plugin` logs "configured plugin path must be a
+    directory" but still loads; a directory needs `index.ts`.
+  - The loader requires `default` to carry `id` plus an `effect` or `setup`
+    function, else: "Plugin must export a default definition with an id and an
+    effect or setup function".
+  - It **never calls** `effect`/`setup` — prove with a module-level
+    `appendFileSync`: the module body runs, `setup()` never does. So daemon
+    work belongs at module evaluation.
+  - A child spawned from module evaluation with a live pipe (or awaited promise)
+    is reported as a "stuck finalizer" at teardown; `stdio: "ignore"` + `unref()`
+    is the only shape that does not stall the host.
+- **opencode v2.3.0 `run` is broken on that host independent of freepi**:
+  `opencode run -m anthropic/claude-sonnet-4` and a nonexistent model both hang
+  the same way ("shutdown did not finish within 10s", stdio server silent after
+  plugin load). Do not debug the plugin on that symptom. The daemon itself was
+  proven healthy in isolation: non-stream completion 1.5 s, SSE stream 18 chunks
+  / 0.67 s, quota OK.
+- The daemon runs there as a **systemd unit** (`/etc/systemd/system/freepi-loopback.service`,
+  `bun …/scripts/serve.mjs`, `Restart=always`); `systemctl restart` yields a new
+  pid + fresh `server.json`, same session id (disk-tier session/state survive).
+- Never `pkill -f serve.mjs` over SSH: the pattern matches the ssh command line
+  itself and kills the session (exit 255). Kill the pid from `ss -ltnp`.
+- The remote login shell is **fish**; `for`/`$(…)`/heredocs in one-liners break.
+  Ship a `.sh` with `scp` and run `sh /root/x.sh`.
+- Both host scripts hardcoded `~/projects/freepi-plugin`; an installed layout
+  lives at `/opt/freepi-plugin`. Both now probe `FREEPI_PLUGIN_REPO` →
+  `~/projects/freepi-plugin` → `/opt/freepi-plugin`.
