@@ -411,3 +411,36 @@ probe evidence recorded here so a future audit does not redo it:
 - `~/.freepi-plugin/server.json.log` contains pre-fix spawn-chain history (`Working...`,
   `Still starting`) from the era when the daemon could be spawned as an omp session. Judge live
   state by `/proc/<pid>/cmdline` and the single state file, not by that log.
+
+## 2026-11-26 — vibe-spec transport port (repair.ts)
+
+- Ported from `~/projects/mistral-vibe/src/core.js`: (1) `sseJson` ASCII escaping for every SSE
+  frame, (2) tool-call argument deltas buffered and re-emitted as ONE complete `tool_calls` frame
+  with repair, finish chunk held last, (3) `reasoning_effort` clamped on the upstream copy only,
+  (4) one lower-effort retry for a starved JSON turn, (5) a stream idle watchdog.
+- **The single most important invariant:** the cache key is computed from the client's raw request
+  text BEFORE clamping. `clampUpstreamBody` lives in `state.ts` and only produces the string that is
+  POSTed upstream; touching `raw` in `server.ts` would silently fragment the cache.
+- Starvation retry is JSON-only by construction: an SSE `Response`'s body cannot be read twice, so
+  that branch returns the stream untouched. `low` is the floor → no retry (never spend twice for
+  nothing).
+- Idle watchdog must **end** the response with the error frame, not `res.destroy()` it: destroy
+  discards unflushed bytes and the host sees a bare socket close instead of `stream_idle_timeout`.
+  Symptom of the bug: test asserts `stream_idle_timeout` in the body, got `partial` only.
+- `node --check file.ts` does NOT strip types (parses as CJS) — it fails on any TS syntax and is
+  useless as a gate here. Import the module in `node -e` instead; that is the real check.
+
+## 2026-11-26 — two sibling host repos landed
+
+- `~/projects/freepi-opencode-plugin` (new): module-evaluation plugin (opencode 2.3.2 never fires
+  hooks), adopt-or-spawn with NO port stepping, JSONC-safe `install.sh` + post-merge validation.
+  Its `test/plugin.test.ts` does model-id parity against a live `node scripts/opencode-provider.mjs`
+  run, so the example cannot drift. `install.sh --dry-run` exits 0 and leaves `opencode.jsonc`
+  byte-identical.
+- `~/projects/freepi-hermes-plugin`: standalone Python, adopts the same daemon, side proxy 8474.
+  Runner is `unittest.TestCase` — `python3 -m unittest tests.test_plugin`; `discover -s tests`
+  fails because there is no `tests/__init__.py` (README corrected).
+- omp subagent rule for this box: use `mistral-vibe/…` models only. `freepi/…` is concurrency-capped
+  and credit-billed; premium ids (`deepseek-v4-pro`) return `model_requires_credits`. A malformed
+  `task.agentModelOverrides` write (object nested under `value`, stale `@worker` keys) makes EVERY
+  spawn die with "No model selected" — write the flat map `{"task":"mistral-vibe/zai-glm-5-3",…}`.

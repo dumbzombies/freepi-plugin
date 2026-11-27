@@ -6,6 +6,8 @@
 //   node scripts/opencode-provider.mjs --json  # machine-readable
 //
 // Paste the object under `provider.freepi` in ~/.config/opencode/opencode.jsonc.
+// Canonical copy for opencode lives in ~/projects/freepi-opencode-plugin
+// (opencode.jsonc.example there is kept in sync by its test suite).
 
 import { loadSettings } from "../src/settings.ts";
 import { providerModels } from "../src/models.ts";

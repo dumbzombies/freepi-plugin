@@ -6,7 +6,7 @@ Provide free-pi (freepi.ai) as a native provider in pi, omp, pi-bolt (one extens
 `~/.pi/agent/settings.json`) and opencode (static provider + the shared daemon) — GitHub device
 login, quota/status commands, an OpenAI-compatible API that preserves ad billing, session rotation
 and exact-response caching — and run safely beside every other loopback plugin on the box
-(mistral-vibe 8790-8799, minimax-plan 8897, purge-pro 8474). Last commit: `8369f01`.
+(mistral-vibe 8790-8799, minimax-plan 8897, purge-pro 8474). Last commit: `098af71`.
 
 ## Architecture
 
@@ -35,6 +35,14 @@ port is a hard error naming the fix.
   (`FREEPI_PLUGIN_RUNTIME` → PATH bun → PATH node; never `process.execPath`; `OMP_*` env stripped
   from the child), `effectiveSettings`, `saveAndApply`, `writeServerState`, `removeServerState`.
 - `format.ts`, `models.ts` (`providerModels` — single source for host registration and `/v1/models`).
+- `repair.ts` — the vibe-spec transport hardening, ported and dependency-free: `sseJson`/`sseFrame`
+  (every SSE frame ASCII-escaped so a transport that decodes each chunk alone cannot split a
+  multi-byte character), `ToolAccumulator` + `StreamTransform` (tool-call argument deltas buffered
+  and re-emitted as ONE complete `tool_calls` frame, finish chunk held to the end, upstream's
+  `finish_reason` preserved), `isCompleteJson`/`repairJson` (a truncated argument string is closed
+  with the pending quote + owed closers, adopted only when it parses), `REASONING_EFFORTS`/
+  `clampReasoning`/`nextLowerEffort` (`minimal` and out-of-range values map onto the weakest
+  supported level), `isStarved` (`length` + no text + no tool call).
 - `index.ts` — extension entry: provider `freepi`, `/freepi`
   (`quota|models|config|settings|login|server|help`), `freepi_quota` tool, `session_start` notice.
 - Default-visible models: 10 (4 free + 6 allowance-charged), via `visibility.ts`.
@@ -57,6 +65,18 @@ supervisor restart is a no-op); **1** foreign listener or startup failure.
 - Client disconnect aborts the upstream turn through the shared `AbortSignal`; a session-rotation
   replay carries the same signal, so a gone client never leaves a billed send open.
 - Turn deadlines: 10 min JSON / 60 min stream → 504; account reads 20 s.
+- Stream idle watchdog (`STREAM_IDLE_MAX_MS`, `FREEPI_STREAM_IDLE_MS`, default 300 s): the timer
+  resets on every upstream chunk; on expiry the upstream signal aborts and the client response is
+  ended WITH an SSE `error` frame (`code: "stream_idle_timeout"`) plus `[DONE]` — `res.destroy()`
+  would discard the unflushed frame, so the host must see a terminated turn, not a bare close.
+- `reasoning_effort` is clamped on the UPSTREAM copy only (`state.ts` `clampUpstreamBody`); the
+  client's request text and therefore the cache key are untouched. `minimal` → weakest level.
+- Starvation recovery: a NON-stream reply with `finish_reason: "length"`, empty content and no tool
+  call is retried ONCE at `nextLowerEffort` with a fresh turn id (own awaited ad cycle). An SSE
+  reply is never retried — its bytes may already have left. No lower rung (`low`) → no second
+  spend. If the retry errors, the first starved-but-valid body is replayed.
+- A miss whose upstream content-type is `event-stream` goes through `StreamTransform`; cached
+  responses and JSON misses stream through unchanged.
 
 ### Scripts
 
@@ -68,13 +88,26 @@ supervisor restart is a no-op); **1** foreign listener or startup failure.
 
 - omp: linked via `omp plugin link`; `omp models` shows `freepi (10)`; completions through the
   daemon return 200 (ad cycle awaited, no `ads_required`).
-- opencode: static provider block + runit service; `opencode models` lists 10 ids.
+- opencode: static provider block + runit service; `opencode models` lists 10 ids. The canonical
+  opencode integration now lives in `~/projects/freepi-opencode-plugin` (module-evaluation plugin,
+  adopt-or-spawn, JSONC-safe `install.sh` with post-merge validation, `/freepi-quota`); its
+  `opencode.jsonc.example` is kept in sync by its own test suite, and `scripts/opencode-provider.mjs`
+  here only generates the block.
+- hermes: `~/projects/freepi-hermes-plugin` (standalone Python, adopts the same daemon, side proxy
+  8474). Packaged and documented; live registration unverified — no `hermes` binary on this box.
 - pi / pi-bolt: `pi-bolt install <dir> --approve`; provider/tool registration verified.
 
 ### Tests
 
-`npm test` → **55 pass, 0 fail** (`node --test test/*.test.mjs`, ~9 s, no network, no credits).
+`npm test` → **62 pass, 0 fail** (`node --test test/*.test.mjs`, no network, no credits).
 
+- `test/repair.test.mjs` (new, 7 cases — vibe-spec transport): ASCII-encoded frames round-trip CJK;
+  fragmented tool-call deltas reassemble into one complete call before the finish chunk; truncated
+  arguments are repaired into parseable JSON with upstream's `length` preserved; `reasoning_effort`
+  clamping (`minimal`/out-of-range → `low`, in-range stands) proven on the upstream POST body;
+  starved turn retried exactly once at one rung lower with a fresh `x-turn-id`; starved at the floor
+  stays ONE POST; a silently stalled stream is terminated with `stream_idle_timeout` and keeps the
+  bytes delivered before the stall.
 - `test/plugin.test.mjs` — fake host: provider shape, model list, commands, config actions,
   interactive menu, quota tool, oauth refresh, `session_start` nudge, provider-vs-API agreement,
   cold-catalog fallback, ad-before-completion ordering.
@@ -104,7 +137,12 @@ one state file each, no spawn chains from current code.
 
 ## Blockers
 
-None.
+- **Live credential expired upstream.** The stored JWT (`~/.freepi-plugin/token`, structurally valid,
+  `exp` 2027) is rejected by `api.freepi.ai` with `{"code":"unauthorized"}` on completions, so no
+  end-to-end turn or real stream could be smoke-tested after this change. Everything else is verified
+  by `test/repair.test.mjs` over real HTTP against a mock upstream. Fix: `node scripts/login.mjs`
+  (interactive GitHub device flow), then re-run the smoke.
+- **hermes live registration unverified** — no `hermes` binary on this host.
 
 ## Next actions
 
