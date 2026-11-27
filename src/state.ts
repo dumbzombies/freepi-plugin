@@ -7,7 +7,7 @@ import { dirname } from "node:path";
 import { SESSION_ID_PATH } from "./config.ts";
 import type { Upstream, MeStats } from "./upstream.ts";
 import type { ResponseCache, CacheStats } from "./cache.ts";
-import { PromptCacheMeter, type PromptCacheStats } from "./telemetry.ts";
+import { clampReasoning, isStarved, nextLowerEffort } from "./repair.ts";
 
 export interface PluginState {
   sessionId: string;
@@ -92,13 +92,22 @@ function replayed(res: Response, body: string): Response {
 }
 
 /** Send one completion as a CLI-style turn (ad cycle + turn id). If upstream
- * says the session itself is spent, rotate and replay once on a fresh one. */
+ * says the session itself is spent, rotate and replay once on a fresh one.
+ *
+ * The upstream copy carries `reasoning_effort` clamped onto a level the model
+ * accepts; the client's request text is never touched, so cache keys stay on
+ * what the caller actually sent. A NON-stream turn that burned its whole
+ * budget on reasoning (`finish_reason: "length"`, no text, no tool calls) is
+ * retried once at the next lower effort with a fresh turn id — free-pi bills
+ * credits per turn, so one bounded retry is the spend-safe ladder. Streamed
+ * turns are never retried: their bytes may already have left the socket. */
 export async function completeWithSessionRetry(
   ctx: Ctx,
   jwt: string,
   body: string,
   signal: AbortSignal,
 ): Promise<SessionCompletion> {
+  const clamped = clampUpstreamBody(body);
   const send = async (sessionId: string): Promise<Response> => {
     const turnId = crypto.randomUUID();
     const gravity = ctx.gravityContext?.(jwt);
@@ -107,18 +116,91 @@ export async function completeWithSessionRetry(
     // pauses a turn without one with `ads_required`. Fire-and-forget raced
     // that check under any real network latency.
     await ctx.upstream.runAdCycle(jwt, sessionId, turnId, gravity);
-    return ctx.upstream.completions(jwt, body, signal, { sessionId, turnId, gravityContext: gravity });
+    return ctx.upstream.completions(jwt, clamped, signal, { sessionId, turnId, gravityContext: gravity });
   };
 
   const first = await send(ctx.state.sessionId);
-  if (first.ok) return { upstream: first, sessionId: ctx.state.sessionId, retried: false };
-
-  const text = await first.text().catch(() => "");
-  if (!isSessionTooLong(first.status, text)) {
-    return { upstream: replayed(first, text), sessionId: ctx.state.sessionId, retried: false };
+  if (!first.ok) {
+    const text = await first.text().catch(() => "");
+    if (!isSessionTooLong(first.status, text)) {
+      return { upstream: replayed(first, text), sessionId: ctx.state.sessionId, retried: false };
+    }
+    const sessionId = await rotateSession(ctx.state, `upstream ${first.status}: ${text.slice(0, 120)}`);
+    return { upstream: await send(sessionId), sessionId, retried: true };
   }
-  const sessionId = await rotateSession(ctx.state, `upstream ${first.status}: ${text.slice(0, 120)}`);
-  return { upstream: await send(sessionId), sessionId, retried: true };
+  // Starvation recovery: only a NON-stream JSON turn can be retried — an SSE
+  // response may have started delivering bytes and the body cannot be safely
+  // consumed here. The first response is buffered and rebuilt below either
+  // way, because an ok Response's body may only be read once.
+  const ctype = first.headers.get("content-type") || "";
+  const rebuild = (text: string): Response => new Response(text, {
+    status: first.status,
+    statusText: first.statusText,
+    headers: { "content-type": ctype || "application/json" },
+  });
+  if (ctype.includes("event-stream")) {
+    return { upstream: first, sessionId: ctx.state.sessionId, retried: false };
+  }
+  const buffered = await first.text().catch(() => "");
+  let data: unknown;
+  try {
+    data = JSON.parse(buffered);
+  } catch {
+    data = null;
+  }
+  if (!data || !isStarved(data)) {
+    return { upstream: rebuild(buffered), sessionId: ctx.state.sessionId, retried: false };
+  }
+
+  // Starved: retry once at the next lower effort with a fresh turn id. The
+  // starved attempt produced no answer the host can use, so the spend is
+  // bounded to this one recovery (free-pi bills credits per turn).
+  const asked = JSON.parse(clamped) as Record<string, unknown>;
+  const lowered = nextLowerEffort(typeof asked.reasoning_effort === "string" ? asked.reasoning_effort : undefined);
+  if (lowered === null) {
+    return { upstream: rebuild(buffered), sessionId: ctx.state.sessionId, retried: false };
+  }
+  const retryBody = JSON.stringify({ ...asked, reasoning_effort: lowered });
+  let second: Response;
+  try {
+    const turnId = crypto.randomUUID();
+    const gravity = ctx.gravityContext?.(jwt);
+    await ctx.upstream.runAdCycle(jwt, ctx.state.sessionId, turnId, gravity);
+    second = await ctx.upstream.completions(jwt, retryBody, signal, {
+      sessionId: ctx.state.sessionId,
+      turnId,
+      gravityContext: gravity,
+    });
+  } catch {
+    // The starved-but-valid first answer is better than a network error:
+    // replay the original body so the client still sees a complete answer.
+    return { upstream: rebuild(buffered), sessionId: ctx.state.sessionId, retried: true };
+  }
+  if (!second.ok) {
+    await second.text().catch(() => {}); // drain for connection reuse
+    return { upstream: rebuild(buffered), sessionId: ctx.state.sessionId, retried: true };
+  }
+  return { upstream: second, sessionId: ctx.state.sessionId, retried: true };
+}
+
+/** Clamp `reasoning_effort` onto the upstream copy of the request body. The
+ * client's text (and therefore the cache key) is untouched; an invalid JSON
+ * body passes through verbatim — the server layer has already rejected those
+ * with a 400 before this runs. */
+function clampUpstreamBody(body: string): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return body;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return body;
+  const src = parsed as Record<string, unknown>;
+  if (!("reasoning_effort" in src)) return body;
+  const clamped = clampReasoning(src.reasoning_effort);
+  if (clamped === undefined) return body;
+  if (clamped === src.reasoning_effort) return body;
+  return JSON.stringify({ ...src, reasoning_effort: clamped });
 }
 
 // ---------- quota ----------

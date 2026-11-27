@@ -25,6 +25,10 @@ export const CATALOG_REFRESH_MS = 10 * 60 * 1000;
  * Streaming turns legitimately run long, so the two caps differ. */
 export const JSON_TURN_MAX_MS = Number(process.env.FREEPI_TURN_TIMEOUT_MS || 600_000);
 export const STREAM_TURN_MAX_MS = Number(process.env.FREEPI_STREAM_TIMEOUT_MS || 3_600_000);
+/** A streaming turn that goes silent mid-stream for this long is dead: emit
+ * an SSE error frame, abort the upstream read and destroy the client
+ * response, so a host sees a terminated turn instead of a hang. */
+export const STREAM_IDLE_MAX_MS = Number(process.env.FREEPI_STREAM_IDLE_MS || 300_000);
 /** Bounds the cheap account reads (/me, /me/stats) used by quota. */
 export const ACCOUNT_READ_TIMEOUT_MS = 20_000;
 

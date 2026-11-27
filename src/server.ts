@@ -5,8 +5,9 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
-import { CATALOG_REFRESH_MS, JSON_TURN_MAX_MS, SERVICE, STREAM_TURN_MAX_MS } from "./config.ts";
+import { CATALOG_REFRESH_MS, JSON_TURN_MAX_MS, SERVICE, STREAM_IDLE_MAX_MS, STREAM_TURN_MAX_MS } from "./config.ts";
 import { ResponseCache } from "./cache.ts";
+import { StreamTransform, sseFrame, sseJson } from "./repair.ts";
 import { PromptCacheMeter } from "./telemetry.ts";
 import { completeWithSessionRetry, createState, quotaView, type Ctx } from "./state.ts";
 import { loadToken } from "./token.ts";
@@ -134,8 +135,12 @@ async function readBody(req: IncomingMessage): Promise<{ text: string } | { tooL
   return tooLarge ? { tooLarge: true } : { text: Buffer.concat(chunks).toString("utf8") };
 }
 
+/** JSON response writer. SSE-adjacent payloads and health bodies are ASCII-
+ * escaped: a transport that decodes each network chunk on its own mangles a
+ * multi-byte character split across chunks, so every body this server emits
+ * on the wire is ASCII (`sseJson`). */
 function json(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
-  const text = JSON.stringify(body);
+  const text = sseJson(body);
   res.writeHead(status, {
     "content-type": "application/json",
     "content-length": Buffer.byteLength(text),
@@ -146,20 +151,81 @@ function json(res: ServerResponse, status: number, body: unknown, headers: Recor
 }
 
 /** Stream a Web ReadableStream to a node response, aborting upstream when the
- * client disconnects. */
-async function pipe(res: ServerResponse, stream: ReadableStream<Uint8Array>, controller: AbortController): Promise<void> {
+ * client disconnects. When `transform` is set (SSE completions), frames are
+ * re-emitted well-formed and ASCII-escaped; otherwise bytes pass through. */
+async function pipe(
+  res: ServerResponse,
+  stream: ReadableStream<Uint8Array>,
+  controller: AbortController,
+  opts?: { transform?: StreamTransform },
+): Promise<void> {
   const onClose = () => controller.abort();
   res.once("close", onClose);
+  // Idle watchdog: upstream silence for STREAM_IDLE_MAX_MS is a dead turn.
+  // Reset on every chunk; on expiry abort the upstream signal (never the
+  // client deadline), then terminate the client response after emitting an
+  // SSE error event so the host sees a failed turn instead of a hang.
+  let idle: NodeJS.Timeout | undefined;
+  const kick = () => {
+    clearTimeout(idle);
+    idle = setTimeout(() => {
+      // Abort the upstream read first so no further bytes arrive, then end the
+      // client response WITH the error frame: res.end flushes what res.destroy
+      // would throw away, so the host decodes a terminated turn, not a bare
+      // socket close.
+      controller.abort();
+      if (opts?.transform && !res.writableEnded) {
+        res.end(`${sseFrame({
+          error: {
+            message: `upstream stream idle for over ${STREAM_IDLE_MAX_MS} ms; the turn was terminated`,
+            type: "freepi_plugin_error",
+            code: "stream_idle_timeout",
+          },
+        })}data: [DONE]\n\n`);
+      } else {
+        res.destroy();
+      }
+    }, STREAM_IDLE_MAX_MS);
+  };
   try {
     const node = Readable.fromWeb(stream as unknown as NodeReadableStream<Uint8Array>);
     node.on("error", () => {
       controller.abort();
       res.destroy();
     });
-    node.pipe(res);
+    if (opts?.transform) {
+      const out = new Readable({ read() {} });
+      kick();
+      node.on("data", (buf: Buffer) => {
+        for (const frame of opts.transform!.chunk(buf)) out.push(frame);
+        kick();
+      });
+      node.on("end", () => {
+        clearTimeout(idle);
+        for (const frame of opts.transform!.finish()) out.push(frame);
+        out.push(null);
+      });
+      node.on("close", () => {
+        clearTimeout(idle);
+        out.push(null);
+      });
+      out.pipe(res);
+    } else {
+      kick();
+      node.on("data", () => kick());
+      node.pipe(res);
+    }
   } catch {
     controller.abort();
     res.destroy();
+  } finally {
+    // The disconnect listener runs for every path; the idle watchdog dies
+    // with the connection (or the response end) so a torn-down turn never
+    // holds a live timer.
+    res.once("close", () => {
+      clearTimeout(idle);
+      res.off("close", onClose);
+    });
   }
 }
 
@@ -277,7 +343,11 @@ async function completions(req: IncomingMessage, res: ServerResponse, ctx: Ctx):
     "x-accel-buffering": "no",
     ...run.headers,
   });
-  await pipe(res, run.stream, client);
+  // An SSE miss is re-emitted through the transform: buffered/repaired tool
+  // calls, held finish chunk, ASCII-escaped frames, plus the idle watchdog.
+  // A cached (or JSON) miss streams through unchanged.
+  const transform = run.ctype.includes("event-stream") ? new StreamTransform() : undefined;
+  await pipe(res, run.stream, client, { transform });
 }
 
 export function createHandler(ctx: Ctx) {
