@@ -7,7 +7,7 @@ Provide free-pi (freepi.ai) as a native provider in pi, omp, pi-bolt (one extens
 login, quota/status commands, credit-code redemption (`/redeem`), an OpenAI-compatible API that
 preserves ad billing, session rotation and exact-response caching, and per-model published
 context/output limits — running safely beside every other loopback plugin on the box
-(mistral-vibe 8790-8799, minimax-plan 8897, purge-pro 8474). Last commit: see `git log -1`.
+(mistral-vibe 8790-8799, minimax-plan 8897, purge-pro 8474). Last commit: `70d46b2`.
 
 ## Architecture
 
@@ -76,7 +76,10 @@ stream deadlines → 504; stream idle watchdog → SSE `stream_idle_timeout` fra
 
 ### Hosts (verified)
 
-- omp: linked; completions through the daemon return 200 (ad cycle awaited).
+- omp: reinstalled 2026-11-29 via `omp plugin uninstall freepi-plugin` +
+  `omp plugin install ~/projects/freepi-plugin` (dev link — `src/` edits need only a restart);
+  `omp models freepi` shows `freepi (10)` with the published per-model limits; completions through
+  the daemon return 200 (ad cycle awaited).
 - opencode: static provider + runit service; `opencode models` lists the freepi ids from the
   patched config (re-verified 2026-11-29).
 - hermes: `~/projects/freepi-hermes-plugin`; live registration unverified (no `hermes` binary).

@@ -591,3 +591,13 @@ models (`gpt-oss-20b` 131k/64k, `ling-3.0-flash` 262k/32k, flagships 1M; particl
 legacy — page prints "—"); `opencode models` lists freepi from the patched config; sibling suite
 3/3. Note: upstream dropped `deepseek-v4-flash` from the live catalog (3 free models now); the
 seed fallback still lists it harmlessly.
+
+## 2026-11-29 — omp install is a dev link; reinstall verification
+
+`omp plugin uninstall freepi-plugin` then `omp plugin install ~/projects/freepi-plugin` links the
+repo checkout (dev link, not a copy): later `src/` edits need only a host restart, no reinstall.
+Verified after the limits change: `omp plugin list` shows `freepi-plugin@0.1.0`, `omp models
+freepi` shows `freepi (10)` with the published per-model numbers (1M/393K deepseek-v4.1-flash,
+131K/66K gpt-oss-20b, 262K/33K ling-3.0-flash, particle 200K/33K fallback). The daemon was NOT
+restarted by the reinstall — same pid in server.json before and after, which is expected: the
+service owns the port, the host only re-reads it.
