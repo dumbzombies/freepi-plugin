@@ -12,7 +12,7 @@ live in `.agents/README.md`; run the **sync** skill after a large verified task.
 |---|---|
 | `src/index.ts` | Extension entry: provider, commands, tool, server bootstrap |
 | `src/server.ts` | Loopback `node:http` OpenAI-compatible API |
-| `src/upstream.ts` | free-pi client: catalog, version/426 gate, `/me`, completions, ads |
+| `src/upstream.ts` | free-pi client: catalog, version/426 gate, `/me`, completions, ads, `/me/redeem` |
 | `src/state.ts` | Session id, spent-session retry, stats settle |
 | `src/token.ts` | Token load/save, device login |
 | `src/cache.ts` | Exact-response LRU with TTL, byte cap, single-flight |

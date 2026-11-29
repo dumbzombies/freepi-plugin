@@ -21,6 +21,11 @@ export const FALLBACK_CLIENT_VERSION = "0.6.19";
 /** Catalog refresh cadence while the plugin server is alive. */
 export const CATALOG_REFRESH_MS = 10 * 60 * 1000;
 
+/** freepi.ai publishes per-model context/output limits on its compare page,
+ * "refreshed automatically". Scraped into the catalog; the static snapshot in
+ * src/model-limits.ts is the fallback when the page is unreachable. */
+export const LIMITS_URL = "https://freepi.ai/models/compare.md";
+
 /** A completion turn that never produces a byte must not park a host forever.
  * Streaming turns legitimately run long, so the two caps differ. */
 export const JSON_TURN_MAX_MS = Number(process.env.FREEPI_TURN_TIMEOUT_MS || 600_000);

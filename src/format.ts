@@ -1,6 +1,8 @@
 // Quota rendering shared by the pi/omp extension and the opencode plugin.
 
 import type { QuotaView } from "./state.ts";
+import type { RedeemResult } from "./upstream.ts";
+import { isRedeemRefusal } from "./upstream.ts";
 
 export function formatCredits(n: number | null): string {
   if (n == null) return "?";
@@ -42,4 +44,16 @@ export function renderQuota(view: QuotaView, fallbackHandle?: string): string {
   if (view.notice) lines.push(`Notice: ${view.notice}`);
   if (view.usage.streak_days != null) lines.push(`Streak: ${view.usage.streak_days} day(s)`);
   return lines.join("\n");
+}
+
+/** One sentence for a redemption, in the CLI's own phrasing. */
+export function renderRedeem(result: RedeemResult): { text: string; type: "info" | "warning" | "error" } {
+  if (result.ok) {
+    return {
+      text: `Added ${result.credits_added.toLocaleString("en-US")} credits. You now have ${result.balance.toLocaleString("en-US")} credits.`,
+      type: "info",
+    };
+  }
+  // A refusal from free-pi is a user-actionable sentence, not our failure.
+  return { text: result.message, type: isRedeemRefusal(result.code) ? "warning" : "error" };
 }

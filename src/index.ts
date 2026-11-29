@@ -6,7 +6,7 @@
 import { deviceLogin, loadToken, tokenExpiry } from "./token.ts";
 import type { QuotaView } from "./state.ts";
 import type { Daemon } from "./runtime.ts";
-import { formatCredits, formatDuration, renderQuota } from "./format.ts";
+import { formatCredits, formatDuration, renderQuota, renderRedeem } from "./format.ts";
 import { effectiveSettings, ensureDaemon, saveAndApply } from "./runtime.ts";
 import type { Catalog } from "./upstream.ts";
 import { providerModels } from "./models.ts";
@@ -124,16 +124,17 @@ interface PiApi {
   on(event: string, handler: (...args: unknown[]) => unknown): void;
   /** Schema builders, host-dependent. omp exposes `zod`; pi and pi-bolt map
    * the `typebox` import to their own copy and expose no builder on `pi`. */
-  zod?: { object(shape: Record<string, unknown>): unknown };
-  typebox?: { Type?: { Object(shape: Record<string, unknown>): unknown } };
+  zod?: { object(shape: Record<string, unknown>): unknown; string?(): unknown };
+  typebox?: { Type?: { Object(shape: Record<string, unknown>): unknown; String?(): unknown } };
 }
 
 // ---------- constants ----------
 
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-// free-pi-cli 0.6.25 declares these for every catalog model (src/provider.ts):
-// CONTEXT_WINDOW = 200000, MAX_OUTPUT_TOKENS = 32768, reasoning: true.
-// Both are overridable through settings (restart required).
+// free-pi-cli 0.6.25 declared one global window (200000) and output cap
+// (32768) for every model. Limits now come per model from the published
+// compare page (src/model-limits.ts); settings.models.contextWindow /
+// models.maxTokens remain as global overrides (null = per-model, restart).
 const MODEL_COMPAT = { supportsDeveloperRole: false };
 
 function hostModels(catalog: Catalog | null, settings: Settings): ProviderModel[] {
@@ -241,6 +242,32 @@ export default async function freepiPlugin(pi: PiApi): Promise<void> {
     }
     const view = await quotaOrUnavailable(daemon, token);
     ctx.ui.notify(renderQuota(view), view.ok ? "info" : "warning");
+  };
+
+  /** Claim a credit code from an email — the CLI's `/redeem`, minus the CLI. */
+  const redeem = async (args: string, ctx: CommandCtx): Promise<void> => {
+    const code = args.trim();
+    if (!code) {
+      ctx.ui.notify("Usage: /freepi redeem FREEPI-XXXX-XXXX (the code from your email)", "warning");
+      return;
+    }
+    const token = await loadToken();
+    if (!token) {
+      // free-pi refuses guest redemptions server-side too; say it before the trip.
+      ctx.ui.notify("Sign in with GitHub to redeem a code. Run /login freepi.", "warning");
+      return;
+    }
+    const result = await daemon.client.redeem(token, code);
+    const { text, type } = renderRedeem(result);
+    ctx.ui.notify(text, type);
+    // A successful claim changes the balance the user sees; refresh the
+    // account reads once so the next /freepi status is not stale.
+    if (result.ok) {
+      const view = await quotaOrUnavailable(daemon, token);
+      if (view.ok) {
+        ctx.ui.notify(`Credits: ${formatCredits(view.quota.remaining_credits_today)} / ${formatCredits(view.quota.allowance_credits)} left (${view.quota.remaining_pct ?? "?"}%)`, "info");
+      }
+    }
   };
 
   /** One-screen account/plugin status. Quota detail lives in /freepi quota. */
@@ -510,6 +537,7 @@ export default async function freepiPlugin(pi: PiApi): Promise<void> {
 
   const subcommands: CompletionItem[] = [
     { value: "quota", label: "quota", description: "Full daily credit, usage, and refill report" },
+    { value: "redeem", label: "redeem", description: "Claim a credit code from an email" },
     { value: "models", label: "models", description: "List free and paid models" },
     { value: "config", label: "config", description: "Show or change plugin settings" },
     { value: "settings", label: "settings", description: "Alias for /freepi config" },
@@ -519,12 +547,14 @@ export default async function freepiPlugin(pi: PiApi): Promise<void> {
   ];
 
   pi.registerCommand("freepi", {
-    description: "free-pi status, quota, models, config, login, and server",
-    input: { hint: "<quota|models|config|settings|login|server|help>" },
+    description: "free-pi status, quota, redeem, models, config, login, and server",
+    input: { hint: "<quota|redeem|models|config|settings|login|server|help>" },
     getArgumentCompletions(prefix: string): CompletionItem[] {
       const text = prefix.trim();
       const head = /^(config|settings)(?:\s+([\s\S]*))?$/i.exec(text);
       if (head) return configCompletions(head[2] ?? "");
+      // A code is opaque; never offer to complete it.
+      if (/^redeem\b/i.test(text)) return null;
       const p = text.toLowerCase();
       return subcommands.filter((c) => c.value.startsWith(p));
     },
@@ -532,6 +562,9 @@ export default async function freepiPlugin(pi: PiApi): Promise<void> {
       const trimmed = args.trim();
       const sub = trimmed.toLowerCase();
       if (sub === "quota") return quota(ctx);
+      if (sub === "redeem" || sub.startsWith("redeem ")) {
+        return redeem(trimmed.split(/\s+/).slice(1).join(" "), ctx);
+      }
       if (sub === "models") return modelList(ctx);
       if (sub === "config" || sub === "settings" || sub.startsWith("config ") || sub.startsWith("settings ")) {
         return config(trimmed.split(/\s+/).slice(1).join(" "), ctx);
@@ -558,7 +591,7 @@ export default async function freepiPlugin(pi: PiApi): Promise<void> {
         return;
       }
       if (sub === "help") {
-        ctx.ui.notify(`Usage: /freepi [quota|models|config|settings|login|server|help]\n${subcommands.map((c) => `  ${c.value.padEnd(9)} ${c.description}`).join("\n")}`, "info");
+        ctx.ui.notify(`Usage: /freepi [quota|redeem|models|config|settings|login|server|help]\n${subcommands.map((c) => `  ${c.value.padEnd(9)} ${c.description}`).join("\n")}`, "info");
         return;
       }
       await status(ctx);
@@ -579,6 +612,38 @@ export default async function freepiPlugin(pi: PiApi): Promise<void> {
       }
       const view = await quotaOrUnavailable(daemon, token);
       return { content: [{ type: "text", text: renderQuota(view) }] };
+    },
+  });
+
+  // The CLI's own verb, so muscle memory and an email's instruction both work
+  // without the CLI installed. `/freepi redeem <code>` is the same handler.
+  pi.registerCommand("redeem", {
+    description: "Redeem a free-pi credit code from an email",
+    input: { hint: "FREEPI-XXXX-XXXX" },
+    handler: async (args: string, ctx: CommandCtx) => redeem(args, ctx),
+  });
+
+  pi.registerTool({
+    name: "freepi_redeem",
+    label: "Redeem free-pi credits",
+    description:
+      "Redeem a free-pi credit code (for example FREEPI-XXXX-XXXX from an email) on the signed-in account. "
+      + "Codes are one-shot and account-bound.",
+    parameters: pi.zod?.object({ code: pi.zod.string?.() ?? { type: "string" } })
+      ?? pi.typebox?.Type?.Object?.({ code: pi.typebox.Type.String?.() ?? { type: "string" } })
+      ?? { type: "object", properties: { code: { type: "string" } }, required: ["code"] },
+    async execute(...args: unknown[]): Promise<ToolResult> {
+      const input = (args[0] ?? {}) as { code?: unknown };
+      const code = typeof input.code === "string" ? input.code.trim() : "";
+      if (!code) {
+        return { content: [{ type: "text", text: "Usage: freepi_redeem { code: \"FREEPI-XXXX-XXXX\" }" }] };
+      }
+      const token = await loadToken();
+      if (!token) {
+        return { content: [{ type: "text", text: "Not logged in to free-pi. Run /login freepi." }] };
+      }
+      const result = await daemon.client.redeem(token, code);
+      return { content: [{ type: "text", text: renderRedeem(result).text }], details: result };
     },
   });
 

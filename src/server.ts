@@ -242,6 +242,8 @@ function modelsPayload(ctx: Ctx): unknown {
     name: m.name,
     free: m.free,
     multiplier: m.multiplier,
+    context_window: m.contextWindow,
+    max_output_tokens: m.maxTokens,
   }));
   return { object: "list", data };
 }
@@ -418,6 +420,38 @@ export function createHandler(ctx: Ctx) {
           return;
         }
         json(res, 200, await quotaView(ctx, jwt));
+        return;
+      }
+      if (req.method === "POST" && (url.pathname === "/v1/redeem" || url.pathname === "/redeem")) {
+        // Credit codes are account-scoped and one-shot: the body is the code
+        // and nothing else, so an oversized body is a bug, not a big prompt.
+        const read = await readBody(req);
+        if ("tooLarge" in read) {
+          json(res, 413, { error: { message: "request body too large", code: "body_too_large" } }, { connection: "close" });
+          return;
+        }
+        let code: unknown;
+        try {
+          code = (JSON.parse(read.text) as { code?: unknown } | null)?.code;
+        } catch {
+          json(res, 400, { error: { message: "request body is not valid JSON", code: "invalid_json" } });
+          return;
+        }
+        if (typeof code !== "string" || code.trim() === "") {
+          json(res, 400, { error: { message: "Usage: /redeem FREEPI-XXXX-XXXX (the code from your email)", code: "missing_code" } });
+          return;
+        }
+        const jwt = bearer(req) ?? (await loadToken());
+        if (!jwt) {
+          json(res, 401, { error: { message: "Sign in with GitHub to redeem a code. Run /login freepi.", code: "no_token" } });
+          return;
+        }
+        const result = await ctx.upstream.redeem(jwt, code);
+        // A refusal is free-pi's own sentence; relay it verbatim so the user
+        // sees "already redeemed" rather than a paraphrased guess.
+        json(res, result.ok ? 200 : result.status, result.ok
+          ? { ok: true, credits_added: result.credits_added, balance: result.balance }
+          : { error: { message: result.message, code: result.code } });
         return;
       }
       json(res, 404, { error: { message: `no route for ${req.method} ${url.pathname}`, type: "freepi_plugin_error" } });

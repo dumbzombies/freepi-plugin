@@ -55,3 +55,59 @@ test("a placeholder api key falls back to the stored token instead of 401", asyn
     upstream.close();
   }
 });
+
+test("/v1/redeem validates its body and reports free-pi refusals with their status", async () => {
+  // Redemption is a spend-adjacent account mutation, so the route must refuse
+  // malformed input before it ever reaches upstream, and must relay free-pi's
+  // own refusal status/message rather than flattening everything to 200 or 500.
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => { raw += c; });
+    req.on("end", () => {
+      if (!req.url.startsWith("/me/redeem")) {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end("{}");
+        return;
+      }
+      seen.push({ path: req.url, body: raw, auth: req.headers.authorization });
+      const { code } = JSON.parse(raw);
+      if (code === "GOOD-CODE") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, credits_added: 20_000, balance: 31_500 }));
+        return;
+      }
+      res.writeHead(409, { "content-type": "application/json" });
+      res.end(JSON.stringify({ code: "already_redeemed", message: "Already redeemed." }));
+    });
+  });
+  await new Promise((r) => upstream.listen(19602, "127.0.0.1", r));
+  const running = await startServer({ ...defaultSettings(), baseUrl: "http://127.0.0.1:19602" });
+  const base = `http://127.0.0.1:${running.port}/v1/redeem`;
+  const post = (body, headers = {}) => fetch(base, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${JWT}`, ...headers },
+    body: typeof body === "string" ? body : JSON.stringify(body),
+  });
+  try {
+    assert.equal((await post("{not json")).status, 400);
+    const blank = await post({ code: "   " });
+    assert.equal(blank.status, 400);
+    assert.equal((await blank.json()).error.code, "missing_code");
+    assert.equal(seen.length, 0, "invalid input reached upstream");
+
+    const ok = await post({ code: "GOOD-CODE" });
+    assert.equal(ok.status, 200);
+    assert.deepEqual(await ok.json(), { ok: true, credits_added: 20_000, balance: 31_500 });
+    assert.equal(seen[0].path, "/me/redeem");
+    assert.equal(seen[0].auth, `Bearer ${JWT}`);
+    assert.deepEqual(JSON.parse(seen[0].body), { code: "GOOD-CODE" });
+
+    const refused = await post({ code: "USED-CODE" });
+    assert.equal(refused.status, 409);
+    assert.deepEqual((await refused.json()).error, { message: "Already redeemed.", code: "already_redeemed" });
+  } finally {
+    await running.close();
+    upstream.close();
+  }
+});

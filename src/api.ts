@@ -6,7 +6,7 @@
 // host's fixed baseURL.
 
 import { readFile, rm } from "node:fs/promises";
-import type { Catalog } from "./upstream.ts";
+import type { Catalog, RedeemResult } from "./upstream.ts";
 import type { QuotaView } from "./state.ts";
 import type { Settings } from "./settings.ts";
 
@@ -109,6 +109,35 @@ export class DaemonClient {
     const res = await this.request("/quota", { headers: { authorization: `Bearer ${jwt}` } });
     if (!res.ok) return null;
     return (await res.json()) as QuotaView;
+  }
+
+  /** Redeem a credit code through the daemon. `ok: false` carries free-pi's sentence. */
+  async redeem(jwt: string, code: string): Promise<RedeemResult> {
+    let res: Response;
+    try {
+      res = await this.request("/v1/redeem", {
+        method: "POST",
+        headers: { authorization: `Bearer ${jwt}`, "content-type": "application/json" },
+        body: JSON.stringify({ code }),
+        // The daemon bounds the upstream call at 15 s; leave room for the hop.
+        signal: AbortSignal.timeout(20_000),
+      });
+    } catch (e) {
+      const reason = e instanceof Error ? e.message : String(e);
+      return { ok: false, status: 502, code: "daemon_unavailable", message: `Couldn't reach the free-pi daemon (${reason}).` };
+    }
+    const body = (await res.json().catch(() => null)) as
+      | { ok?: boolean; credits_added?: number; balance?: number; error?: { message?: string; code?: string } }
+      | null;
+    if (res.ok && body?.ok === true && typeof body.credits_added === "number" && typeof body.balance === "number") {
+      return { ok: true, status: 200, credits_added: body.credits_added, balance: body.balance };
+    }
+    return {
+      ok: false,
+      status: res.status,
+      code: body?.error?.code ?? "unexpected_response",
+      message: body?.error?.message ?? "Couldn't redeem your code (the daemon said no).",
+    };
   }
 
   /** Push settings the daemon applies live (cache limits, model filters). */

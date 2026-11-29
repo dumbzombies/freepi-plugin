@@ -3,7 +3,20 @@
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { ACCOUNT_READ_TIMEOUT_MS, BASE_URL, CLIENT_VERSION_PATH, FALLBACK_CLIENT_VERSION, UA } from "./config.ts";
+import {
+  ACCOUNT_READ_TIMEOUT_MS,
+  BASE_URL,
+  CLIENT_VERSION_PATH,
+  FALLBACK_CLIENT_VERSION,
+  LIMITS_URL,
+  UA,
+} from "./config.ts";
+import { MODEL_LIMITS_SNAPSHOT, matchLimits, parseLimitsTable } from "./model-limits.ts";
+import type { ModelLimits } from "./model-limits.ts";
+
+/** The one URL that publishes the compare table. Tests/dev point BASE_URL at
+ * stubs, so the limits scrape must compare against this literal. */
+const CANONICAL_URL = "https://api.freepi.ai";
 
 /** Compare dotted versions: negative when a < b. */
 function compareVersions(a: string, b: string): number {
@@ -28,6 +41,10 @@ export interface CatalogModel {
   unavailable?: boolean;
   section?: string;
   multiplier: number;
+  /** Per-model limits from freepi.ai/models/compare; null when the page
+   * published no numbers for this model. */
+  contextWindow?: number | null;
+  maxOutput?: number | null;
 }
 
 export interface Catalog {
@@ -54,6 +71,26 @@ export interface MeStats {
   streak?: { days: number };
   lifetime_requests?: number;
 }
+
+/** Refusal codes free-pi-cli 0.6.28 surfaces verbatim (src/redeem-tool.ts). */
+const REDEEM_REFUSALS: Record<string, true> = {
+  not_found: true,
+  not_yours: true,
+  expired: true,
+  already_redeemed: true,
+  rate_limited: true,
+  guest_login_required: true,
+  not_redeemable: true,
+};
+
+/** True when a refusal is free-pi telling the user something they can act on. */
+export function isRedeemRefusal(code: string): boolean {
+  return REDEEM_REFUSALS[code] === true;
+}
+
+/** POST /me/redeem outcome. `status` is what the daemon relays to its client. */
+export type RedeemResult = { ok: true; status: 200; credits_added: number; balance: number }
+  | { ok: false; status: number; code: string; message: string };
 
 export class Upstream {
   catalog: Catalog | null = null;
@@ -106,8 +143,37 @@ export class Upstream {
     };
   }
 
-  /** GET /client-version — public; parses usage multipliers out of names. */
+  private limitsFetchedAt = 0;
+  /** Slug -> published limits, from freepi.ai/models/compare (or the shipped
+   * snapshot when the page is unreachable). */
+  private limits: Record<string, ModelLimits> = MODEL_LIMITS_SNAPSHOT;
+
+  /** Per-model published limits; never returns a partial map. */
+  async refreshLimits(): Promise<Record<string, ModelLimits>> {
+    // Only real freepi is known to publish the page; a dev/proxy BASE_URL
+    // would just time out, so skip the fetch (tests stay network-free).
+    // Compare against the CANONICAL_URL literal, not BASE_URL: in tests
+    // BASE_URL itself is redirected to a stub.
+    if (this.baseUrl !== CANONICAL_URL) return this.limits;
+    const REFRESH_MS = 60 * 60 * 1000;
+    if (Date.now() - this.limitsFetchedAt < REFRESH_MS) return this.limits;
+    this.limitsFetchedAt = Date.now();
+    try {
+      const res = await fetch(LIMITS_URL, { headers: { "user-agent": UA }, signal: AbortSignal.timeout(10_000) });
+      if (res.ok) {
+        // Parse before adopting, so a malformed page keeps the old map.
+        this.limits = parseLimitsTable(await res.text());
+      }
+    } catch { /* keep the previous map */ }
+    return this.limits;
+  }
+
+  /** GET /client-version — public; parses usage multipliers out of names.
+   * Also adopts per-model limits from the compare page (fetched in the
+   * background; until it lands the join uses the last map / shipped
+   * snapshot, so the first catalog may briefly carry snapshot numbers). */
   async refreshCatalog(): Promise<Catalog | null> {
+    void this.refreshLimits();
     try {
       const res = await fetch(new URL("/client-version", this.baseUrl), {
         headers: { "user-agent": UA },
@@ -124,10 +190,18 @@ export class Upstream {
       };
       this.adoptVersion(d.latest);
       this.adoptVersion(d.min);
-      const models = (d.models || []).map((m) => ({
-        ...m,
-        multiplier: Number(m.usage_x ?? /~([\d.]+)x/.exec(m.name)?.[1] ?? 1),
-      }));
+      const limits = this.limits;
+      const models = (d.models || []).map((m) => {
+        const found = matchLimits(limits, m.id);
+        return {
+          ...m,
+          multiplier: Number(m.usage_x ?? /~([\d.]+)x/.exec(m.name)?.[1] ?? 1),
+          // null (not undefined) when the page publishes no numbers, so the
+          // settings-override path in providerModels distinguishes the two.
+          contextWindow: found?.contextWindow ?? null,
+          maxOutput: found?.maxOutput ?? null,
+        };
+      });
       this.catalog = {
         latest: d.latest,
         min: d.min,
@@ -158,6 +232,47 @@ export class Upstream {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * POST /me/redeem — the same call free-pi-cli makes for `/redeem <code>`
+   * (src/redeem-tool.ts): bearer auth, `{code}`, 15 s bound, `redirect: "error"`
+   * so a hijacked redirect can never carry the bearer elsewhere.
+   *
+   * Never throws: a network failure becomes a typed result, because the caller
+   * is a user command that must render a sentence either way.
+   */
+  async redeem(jwt: string, rawCode: string): Promise<RedeemResult> {
+    const code = rawCode.trim();
+    let res: Response;
+    try {
+      res = await this.authedFetch(new URL("/me/redeem", this.baseUrl), () => ({
+        method: "POST",
+        headers: { ...this.authHeaders(jwt), "content-type": "application/json" },
+        body: JSON.stringify({ code }),
+        signal: AbortSignal.timeout(15_000),
+        redirect: "error",
+      }));
+    } catch (e) {
+      const reason = e instanceof Error ? e.message : String(e);
+      return { ok: false, status: 502, code: "unreachable", message: `Couldn't reach free-pi to redeem your code (${reason}).` };
+    }
+    const body = (await res.json().catch(() => null)) as
+      | { ok?: boolean; credits_added?: number; balance?: number; code?: string; message?: string }
+      | null;
+    if (res.ok && body?.ok === true && typeof body.credits_added === "number" && typeof body.balance === "number") {
+      return { ok: true, status: 200, credits_added: body.credits_added, balance: body.balance };
+    }
+    // A known refusal carries free-pi's own sentence; anything else is opaque.
+    if (typeof body?.code === "string" && REDEEM_REFUSALS[body.code] === true && typeof body.message === "string") {
+      return { ok: false, status: res.status === 200 ? 400 : res.status, code: body.code, message: body.message };
+    }
+    return {
+      ok: false,
+      status: res.ok ? 400 : res.status,
+      code: typeof body?.code === "string" ? body.code : "unexpected_response",
+      message: "Couldn't redeem your code (the server said no). Try again in a moment.",
+    };
   }
 
   /** POST /v1/chat/completions — raw upstream Response for streaming. */

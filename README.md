@@ -11,6 +11,7 @@ Unofficial. Not affiliated with free-pi / freepi.ai. It speaks the same backend 
 - add free-pi via `/login freepi` (GitHub device flow, same endpoints as the CLI)
 - select free-pi models directly as `freepi/<model>`
 - check today's credits with `/freepi` or the `freepi_quota` tool
+- claim a credit code from an email with `/redeem FREEPI-XXXX-XXXX` (no CLI needed)
 - keep the ad cycle, session rotation, force-upgrade gate, and exact-response cache intact
 
 Model metadata mirrors `free-pi-cli` 0.6.25: every catalog model is registered with a 200,000-token
@@ -20,7 +21,7 @@ The plugin does not invent per-model limits from other catalogs.
 There is no dashboard, MCP server, or Anthropic bridge. One daemon per user (`scripts/serve.mjs`,
 spawned by the first host that needs it) owns the loopback port and publishes it in
 `~/.freepi-plugin/server.json`; every host is a client of it. It implements `POST /v1/chat/completions`,
-`GET /v1/models`, `GET /v1/quota`, and `GET /healthz`.
+`GET /v1/models`, `GET /v1/quota`, `POST /v1/redeem`, and `GET /healthz`.
 
 ## Install
 
@@ -103,6 +104,8 @@ writes `~/.freepi-plugin/token`; all three hosts share that file.
 /model freepi/...      # pick a free-pi model
 /freepi                # status: server, models, login, handle/tier, quota line
 /freepi quota          # full quota: credits left, used, refill, streak
+/redeem <code>         # claim a credit code from an email (same as the CLI's /redeem)
+/freepi redeem <code>  # identical; also available as the freepi_redeem tool
 /freepi models         # registered model list (premium-only models hidden)
 /freepi config         # show every setting
 /freepi settings       # same as /freepi config

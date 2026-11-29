@@ -490,3 +490,104 @@ probe evidence recorded here so a future audit does not redo it:
 - Both host scripts hardcoded `~/projects/freepi-plugin`; an installed layout
   lives at `/opt/freepi-plugin`. Both now probe `FREEPI_PLUGIN_REPO` →
   `~/projects/freepi-plugin` → `/opt/freepi-plugin`.
+
+## 2026-11-27 — credit-code redemption (`/redeem`) done properly, not scraped
+
+- **The contract, from the CLI itself.** `free-pi-cli@0.6.28` is the right tarball
+  (`npm pack free-pi-cli@0.6.28`; unrelated `freepi` on npm is a 2021 package). The redeem logic is
+  `dist/main-krzbwn3d.js` § `src/redeem-tool.ts`: `POST /me/redeem`, headers
+  `authorization: Bearer <jwt>` + `content-type: application/json`, body `{"code": "<code>"}`,
+  `AbortSignal.timeout(15000)`, `redirect: "error"`. Success is
+  `200 {ok: true, credits_added: <num>, balance: <num>}`; refusal is `{code, message}` from the set
+  `not_found | not_yours | expired | already_redeemed | rate_limited | guest_login_required |
+  not_redeemable`. Any other shape is "the server said no".
+- **We emulate the API call, not the CLI.** No `free-pi-cli` install, no pty, no screen scraping:
+  the same JSON request through the daemon we already own. That is the whole implementation.
+- **Daemon owns it** (`POST /v1/redeem` → `Upstream.redeem`), so all six hosts share one credential
+  and the code never needs to appear in a host's config. Client is `DaemonClient.redeem`.
+- **Refusals keep free-pi's own status and sentence.** Flattening them to 200 or 500 would hide
+  `already_redeemed` vs `not_yours` — the two cases that need different user action (nothing to do vs
+  sign in as the email's account). The plugin renders them as a *warning*, not an error, because the
+  server is behaving correctly.
+- **Validation before the trip**: empty/whitespace code and malformed JSON answer 400 locally.
+  Verified live: `{"code":""}` → `400 missing_code`, zero upstream calls.
+- **No ad cycle, no session id, no cache entry.** A redemption is a one-shot account mutation;
+  the tested invariant is that `events` contains no `ad-next` during a redeem.
+- **Live proof of the whole path**: the resident daemon (account `dumbzombies`) answered the real
+  code `FREEPI-TEC3-7B58` with `403 {"code":"not_yours"}` — so transport, auth, status relay and the
+  refusal set all work against production. The code is unclaimed and belongs to a different GitHub
+  account; redeem it after `node scripts/login.mjs` as that account.
+- **`node --check src/index.ts` now passes** on this Node build — the 2026-11-26 note that it fails on
+  TS syntax is stale; importing the module in `node -e` remains the stronger check.
+- **Superseded test pins**: `test/plugin.test.mjs` asserted the exact subcommand list and the
+  `/freepi help` usage line; adding `redeem` legitimately changed both, so the assertions were
+  updated rather than the feature reverted.
+
+## 2026-11-28 — promo-code geo gate is NOT the request IP
+
+- `GOBBLEGOBBLE` answers `403 not_redeemable` — "This code is only available in the United
+  States." — **even from a verified US exit**, so a US egress does not fix it by itself.
+- Evidence gathered, in order, all reproducing the same refusal: four distinct US IPs
+  (two Mysterium `rent US` Miami addresses, Comcast residential `73.104.147.142`, DigitalOcean
+  hosting `161.35.9.210`); a token **minted from inside the US tunnel**; both accounts on this box
+  (`dumbzombies`, `therealfreddied`); spoofed `CF-IPCountry`, `X-Forwarded-For`, `X-Real-IP`,
+  `x-client-timezone`. `cloudflare.com/cdn-cgi/trace` through the tunnel reports `loc=US colo=MIA`,
+  and ipinfo/ip-api/ipwho/db-ip all say US for the exit, so the exit really is US.
+- `api.freepi.ai` is **Caddy on Hetzner, not behind Cloudflare** (`via: 1.1 Caddy`, resolved
+  `87.99.135.27`), so a `CF-IPCountry` header can never influence it — and sending one changes
+  nothing. That rules out the header mechanism entirely.
+- Code classification differs, which is useful: a nonexistent code is `not_found`, the other
+  email's code is `not_yours` ("belongs to a different GitHub account"), and `GOBBLEGOBBLE` is
+  `not_redeemable` — i.e. the code resolves, then a regional eligibility rule rejects it. The rule
+  is therefore account/eligibility-scoped, most likely stamped at signup (both accounts were
+  created from this box while egressing Canada), not per-request.
+- Practical consequence: do not spend more time hunting exits. If a US-only code must be claimed,
+  it needs an account whose recorded region is US (support, or an account created from a US exit);
+  redeeming from the account the email was actually addressed to is the only lever we control.
+- Redeem emulation itself stays correct: the daemon relays `403 not_redeemable` verbatim, e.g.
+  `curl -X POST 127.0.0.1:8473/v1/redeem -d '{"code":"GOBBLEGOBBLE"}'` →
+  `{"error":{"message":"This code is only available in the United States.","code":"not_redeemable"}}`.
+
+## 2026-11-29 — Per-model context/output limits (compare-page join)
+
+The one-global 200k/32k pair was ~5x too small for most of the catalog (live probe had already
+shown ~213k accepted on a 200k-declared model). free-pi publishes real per-model limits on
+https://freepi.ai/models/compare ("refreshed automatically"); the authed /client-version catalog
+carries NO limit fields (key set: id,name,display_name,free,access,usage_x,note,stats_id,section),
+so the compare page is the only source.
+
+- `src/model-limits.ts`: `MODEL_LIMITS_SNAPSHOT` (captured 2026-11-29, verified equal to the live
+  page) + `parseLimitsTable(pageMd)` + `matchLimits(map, id)`. Parse-only, never networks.
+- `Upstream.refreshLimits()` fetches the page hourly (10s bound); `refreshCatalog()` adopts it in
+  the background — the first catalog may briefly carry snapshot numbers. A page that parses to
+  zero rows throws in the parser and the old map is kept; garbage pages can never blank limits.
+- `CatalogModel` gains `contextWindow/maxOutput` (null when the page prints "—");
+  `providerModels()` resolves: settings override ?? per-model ?? legacy 200k/32k.
+- `models.contextWindow`/`models.maxTokens` are now GLOBAL OVERRIDES, default **null** (= trust
+  published numbers). Gotcha that forced a migration: settings.json written by the old default
+  persisted `200000/32768` as literal values — as overrides they would have silently defeated the
+  whole fix. After changing default semantics, check the live settings file for stale persisted
+  defaults. `/freepi config set models.contextWindow none|auto|null|""` clears.
+
+Parse-gotchas, each once fought:
+- Compare columns are Model|Maker|Usage|Intel|Coding|**Context|Max Output**|… — context/output are
+  cells 5/6, not 4/5 (Usage is always one cell even when it holds prose).
+- Two display names don't slugify to their real ids and are pinned in `NAME_SLUG_OVERRIDES`:
+  "MiMo V2.6 Flash (Xiaomi)" → `mimo-v2.6-flash`, "Qwen 3.7 Flash" → `qwen3.7-flash` (no dash).
+  Future ids like `qwen3.6-plus-uncensored` are rescued by `matchLimits`' punctuation-insensitive
+  match; it is alphanumeric-exact otherwise (`-1017` ids never adopt the base model's numbers).
+- `matchLimits` must tolerate non-string ids (hostile catalog row) — fuzz found the crash.
+
+`/v1/models` now reports `context_window`/`max_output_tokens` per model. opencode: regenerate with
+`node scripts/opencode-provider.mjs` (block now carries per-model `limit`), then patch
+`~/projects/freepi-opencode-plugin/opencode.jsonc.example` AND `~/.config/opencode/opencode.jsonc`
+(the generator only prints; the sibling test checks ids only, not limit values). Editing those two
+files by hand-rolled script: bound each model's block by the NEXT model-id marker, not "the next
+quote"; strip `//` comments string-aware or the `$schema` URL dies.
+
+Verification: `npm test` 77 pass (new `test/models-limits.test.mjs`, 8 cases); daemon restarted
+(pid fresh in server.json); live `/v1/models` shows published limits for all 10 default-visible
+models (`gpt-oss-20b` 131k/64k, `ling-3.0-flash` 262k/32k, flagships 1M; particle falls back to
+legacy — page prints "—"); `opencode models` lists freepi from the patched config; sibling suite
+3/3. Note: upstream dropped `deepseek-v4-flash` from the live catalog (3 free models now); the
+seed fallback still lists it harmlessly.

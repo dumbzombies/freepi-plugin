@@ -19,7 +19,7 @@ export interface Settings {
   port: number;
   cache: { enabled: boolean; ttlMs: number; maxEntries: number; maxBytes: number };
   ads: { gravity: boolean };
-  models: { freeOnly: boolean; showPremium: boolean; hidden: string[]; contextWindow: number; maxTokens: number };
+  models: { freeOnly: boolean; showPremium: boolean; hidden: string[]; contextWindow: number | null; maxTokens: number | null };
 }
 
 export const SETTINGS_PATH = join(DATA_DIR, "settings.json");
@@ -35,7 +35,7 @@ export function defaultSettings(): Settings {
       maxBytes: CACHE_MAX_BYTES,
     },
     ads: { gravity: true },
-    models: { freeOnly: false, showPremium: false, hidden: [], contextWindow: 200_000, maxTokens: 32_768 },
+    models: { freeOnly: false, showPremium: false, hidden: [], contextWindow: null, maxTokens: null },
   };
 }
 
@@ -62,6 +62,14 @@ function parseNumber(raw: string, min: number, max: number, label: string): numb
     throw new Error(`${label} must be an integer ${min}..${max}, got "${raw}"`);
   }
   return n;
+}
+
+/** Like parseNumber, but "" / "null" / "none" / "auto" resets to null
+ * (= per-model published limits instead of a global override). */
+function parseNullableNumber(raw: string, min: number, max: number, label: string): number | null {
+  const v = raw.trim().toLowerCase();
+  if (v === "" || ["null", "none", "auto", "off"].includes(v)) return null;
+  return parseNumber(v, min, max, label);
 }
 
 export const SETTING_KEYS: SettingKey[] = [
@@ -177,21 +185,21 @@ export const SETTING_KEYS: SettingKey[] = [
   {
     path: "models.contextWindow",
     type: "number",
-    description: "advertised context window in tokens",
+    description: "override all models' context window (empty = per-model published limits)",
     restart: true,
     get: (s) => s.models.contextWindow,
     set: (s, raw) => {
-      s.models.contextWindow = parseNumber(raw, 1000, 2_000_000, "models.contextWindow");
+      s.models.contextWindow = parseNullableNumber(raw, 1000, 2_000_000, "models.contextWindow");
     },
   },
   {
     path: "models.maxTokens",
     type: "number",
-    description: "advertised max output tokens",
+    description: "override all models' max output tokens (empty = per-model published limits)",
     restart: true,
     get: (s) => s.models.maxTokens,
     set: (s, raw) => {
-      s.models.maxTokens = parseNumber(raw, 1, 1_000_000, "models.maxTokens");
+      s.models.maxTokens = parseNullableNumber(raw, 1, 1_000_000, "models.maxTokens");
     },
   },
 ];

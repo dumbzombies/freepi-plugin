@@ -25,11 +25,32 @@ const EXPIRED = `h.${Buffer.from(JSON.stringify({ exp: 1_000_000 })).toString("b
 
 const events = [];
 const seen = [];
+/** Bodies the stub received on POST /me/redeem, to prove the code travels intact. */
+const redeemBodies = [];
 const stub = http.createServer((req, res) => {
-  req.resume();
+  let raw = "";
+  req.on("data", (c) => { raw += c; });
   req.on("end", () => {
     const url = new URL(req.url, "http://127.0.0.1");
     seen.push({ path: url.pathname, headers: req.headers });
+    if (url.pathname === "/me/redeem") {
+      redeemBodies.push({ body: raw, headers: req.headers });
+      let code;
+      try { code = JSON.parse(raw).code; } catch { code = ""; }
+      if (code === "FREEPI-TEC3-7B58") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, credits_added: 20_000, balance: 31_500 }));
+        return;
+      }
+      if (code === "FREEPI-USED-0001") {
+        res.writeHead(409, { "content-type": "application/json" });
+        res.end(JSON.stringify({ code: "already_redeemed", message: "This code was already redeemed on this account." }));
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ code: "not_found", message: "We couldn't find that code." }));
+      return;
+    }
     if (url.pathname === "/client-version") {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({
@@ -152,6 +173,8 @@ test("provider points at the loopback server and mirrors the catalog", () => {
   assert.equal(provider.apiKey, "freepi");
   assert.deepEqual(provider.models.map((m) => m.id), ["free-a", "charged-b"]);
   const first = provider.models[0];
+  // free-a has no published limits (fixture catalog + no scrape in tests), so
+  // providerModels falls back to the documented legacy defaults.
   assert.equal(first.contextWindow, 200_000);
   assert.equal(first.maxTokens, 32_768);
   assert.equal(first.reasoning, true);
@@ -264,7 +287,7 @@ test("the interactive settings menu renders, filters, toggles, and exits", async
 test("argument completions list subcommands and setting keys", async () => {
   const complete = commands.get("freepi").getArgumentCompletions;
   const subs = await complete("");
-  assert.deepEqual(subs.map((c) => c.value).slice(0, 3), ["quota", "models", "config"]);
+  assert.deepEqual(subs.map((c) => c.value).slice(0, 4), ["quota", "redeem", "models", "config"]);
   const keys = await complete("config set cache.");
   assert.deepEqual(keys.map((c) => c.value), [
     "set cache.enabled",
@@ -310,6 +333,57 @@ test("the freepi_quota tool returns the rendered report", async () => {
   assert.match(result.content[0].text, /Credits: 12000 \/ 15000 left/);
 });
 
+test("/freepi redeem claims a code through the daemon and reports the new balance", async () => {
+  redeemBodies.length = 0;
+  const notes = await run("freepi", "redeem FREEPI-TEC3-7B58");
+  assert.deepEqual(redeemBodies.map((r) => JSON.parse(r.body).code), ["FREEPI-TEC3-7B58"]);
+  // The exact upstream contract the CLI uses: bearer auth, JSON code, no ad cycle.
+  assert.equal(redeemBodies[0].headers.authorization, `Bearer ${JWT}`);
+  assert.equal(redeemBodies[0].headers["content-type"], "application/json");
+  assert.equal(events.includes("ad-next"), false, "redemption must not run an ad cycle");
+  assert.match(notes[0].message, /Added 20,000 credits\. You now have 31,500 credits\./);
+  assert.equal(notes[0].type, "info");
+  // A claim changes the visible balance, so the command refreshes it once.
+  assert.match(notes[1].message, /Credits: 12000 \/ 15000 left/);
+});
+
+test("a refusal is relayed verbatim as a warning, not treated as a plugin error", async () => {
+  const used = await run("freepi", "redeem FREEPI-USED-0001");
+  assert.match(used[0].message, /This code was already redeemed on this account\./);
+  assert.equal(used[0].type, "warning");
+
+  const missing = await run("freepi", "redeem FREEPI-NOPE-9999");
+  assert.match(missing[0].message, /We couldn't find that code\./);
+  assert.equal(missing[0].type, "warning");
+});
+
+test("/redeem works as a top-level command, and a missing code states the usage", async () => {
+  const notes = [];
+  await commands.get("redeem").handler("FREEPI-TEC3-7B58", {
+    ui: { notify(message, type) { notes.push({ message, type }); } },
+  });
+  assert.match(notes[0].message, /Added 20,000 credits/);
+
+  const empty = await run("freepi", "redeem");
+  assert.match(empty[0].message, /Usage: \/freepi redeem FREEPI-XXXX-XXXX/);
+  assert.equal(empty[0].type, "warning");
+});
+
+test("the freepi_redeem tool claims a code and exposes the typed result", async () => {
+  const tool = tools.get("freepi_redeem");
+  assert.ok(tool, "redeem tool not registered");
+  const ok = await tool.execute({ code: "FREEPI-TEC3-7B58" });
+  assert.match(ok.content[0].text, /Added 20,000 credits/);
+  assert.deepEqual(ok.details, { ok: true, status: 200, credits_added: 20_000, balance: 31_500 });
+
+  const bad = await tool.execute({ code: "FREEPI-USED-0001" });
+  assert.match(bad.content[0].text, /already redeemed/);
+  assert.equal(bad.details.ok, false);
+
+  const empty = await tool.execute({});
+  assert.match(empty.content[0].text, /Usage: freepi_redeem/);
+});
+
 test("a turn through the provider runs the ad cycle before the completion", async () => {
   events.length = 0;
   seen.length = 0;
@@ -336,7 +410,7 @@ test("a turn through the provider runs the ad cycle before the completion", asyn
 
 test("a permission-denied command and a missing login stay honest", async () => {
   const out = text(await run("freepi", "help"));
-  assert.match(out, /Usage: \/freepi \[quota\|models\|config\|settings\|login\|server\|help\]/);
+  assert.match(out, /Usage: \/freepi \[quota\|redeem\|models\|config\|settings\|login\|server\|help\]/);
   const login = text(await run("freepi", "login"));
   assert.match(login, /Run \/login freepi/);
   const unknown = await run("freepi", "config bogus");
