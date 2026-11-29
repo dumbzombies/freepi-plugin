@@ -601,3 +601,13 @@ freepi` shows `freepi (10)` with the published per-model numbers (1M/393K deepse
 131K/66K gpt-oss-20b, 262K/33K ling-3.0-flash, particle 200K/33K fallback). The daemon was NOT
 restarted by the reinstall — same pid in server.json before and after, which is expected: the
 service owns the port, the host only re-reads it.
+
+## 2026-11-29 — hermes plugin carries the same limits
+
+`~/projects/freepi-hermes-plugin` now mirrors `src/model-limits.ts` in Python
+(`model_limits.py`, commit 7084a81): same snapshot, same parser cells 5/6, same
+`match_limits()` punctuation-insensitive rescue. Deployed to the `hermes`
+container on hostinger (atomic swap + validate) and verified live: `hermes
+freepi models` prints sizes, `hermes -z -m freepi/deepseek-v4.1-flash` returns a
+real completion. When the TS snapshot changes, mirror the edit — the two files
+have no shared source; a diff between them is a stale snapshot, not a bug.
