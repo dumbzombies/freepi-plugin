@@ -690,3 +690,33 @@ into the glob, move the files into `test/` root rather than widening the glob to
 (disk-cache tests assume sibling-only discovery).
 
 Verification for this pass: `npm test` 77/77, `node --test test/regressions/*.test.mjs` 17/17.
+
+## 2026-12-10 — Committed the bug-hunt pass; limits drift and the .md mirror gotcha
+
+The eight bug-hunt fixes and the snapshot re-capture are now commits: `de55a04` (fixes +
+`test/regressions/`), `4414cd8` (snapshot), `c1d76d7` (memory bank). Working tree clean.
+Re-verified this session: `npm test` 77/77; `node --test test/regressions/*.test.mjs` 17/17;
+daemon restarted via `sv restart freepi-loopback` (healthz reports `service: freepi-plugin`,
+fresh pid in `~/.freepi-plugin/server.json`).
+
+**Limits gotcha — capture the `.md` mirror, not the HTML page.** `GET
+https://freepi.ai/models/compare` returns the Next.js HTML shell; feeding it to `parseLimitsTable`
+yields zero rows and the parser throws ("no parsable limit rows"), so a capture taken from the HTML
+page silently proves nothing. The real source is `LIMITS_URL` in `src/config.ts`:
+`https://freepi.ai/models/compare.md` (~4.6 KB, `| Model | … | Context window | Max output | … |`).
+Verify a refresh by parsing that file with `parseLimitsTable` and diffing against
+`MODEL_LIMITS_SNAPSHOT`.
+
+**Live drift observed 2026-12-10 vs the 2026-12-07 snapshot** (page changes on its own schedule, so
+do not treat either side as stable): `deepseek-v4.1-flash` max output 943,718 (snapshot said
+384,000); `kimi-k3.1-pro` 693,000 (snapshot said 943,718); `savant-1.4` is published at
+1,048,576 / 384,000 and was missing from the snapshot. The running daemon already serves the live
+values because `Upstream.refreshLimits()` wins over the snapshot; only the offline fallback and the
+opencode/hermes mirrors lag. Also note the live `/v1/models` list can exceed the counted default
+view (12 served vs the 11 recorded on 2026-12-07) — recount from a live daemon rather than trusting
+the memo.
+
+Reported values during boot were verified against the live `.md` mirror and then reverted, because
+refreshing the snapshot was not part of the requested sync; the tree is clean at session end. When
+doing that refresh, follow the documented order: snapshot + `test/models-limits.test.mjs` fixture →
+`node scripts/opencode-provider.mjs` → both opencode JSONC files → hermes `model_limits.py`.

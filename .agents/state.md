@@ -7,8 +7,8 @@ Provide free-pi (freepi.ai) as a native provider in pi, omp, pi-bolt (one extens
 login, quota/status commands, credit-code redemption (`/redeem`), an OpenAI-compatible API that
 preserves ad billing, session rotation and exact-response caching, and per-model published
 context/output limits — running safely beside every other loopback plugin on the box
-(mistral-vibe 8790-8799, minimax-plan 8897, purge-pro 8474). Last commit: `8cf62a8` plus the
-uncommitted catalog-refresh and bug-hunt changes.
+(mistral-vibe 8790-8799, minimax-plan 8897, purge-pro 8474). Last commit: `c1d76d7`; working tree
+clean.
 
 ## Architecture
 
@@ -131,10 +131,13 @@ rows" fails by design. Sibling suites: opencode 3/3, hermes 6/6. `scripts/*.mjs`
 
 ## Next actions
 
-- Commit the bug-hunt fixes (`src/runtime.ts`, `src/config.ts`, `src/server.ts`, `src/cache.ts`,
-  `src/repair.ts`, `src/api.ts`, `src/index.ts`, `src/state.ts`, `test/regressions/*`) and the
-  catalog refresh (`src/model-limits.ts`, `test/models-limits.test.mjs`, opencode example, hermes
-  mirror).
+- **Refresh the limits snapshot to the live values (pending).** `https://freepi.ai/models/compare.md`
+  on 2026-12-10 publishes `deepseek-v4.1-flash` 1,048,576 / **943,718** (snapshot: 384,000),
+  `kimi-k3.1-pro` 1,048,576 / **693,000** (snapshot: 943,718) and `savant-1.4` 1,048,576 / 384,000
+  (absent). The daemon already serves these from the live fetch; only the offline snapshot and the
+  opencode/hermes mirrors lag. Apply in order: `src/model-limits.ts` + `test/models-limits.test.mjs`
+  fixture, `node scripts/opencode-provider.mjs`, both opencode JSONC files, hermes
+  `model_limits.py`.
 - The regression suite in `test/regressions/` can be folded into the `test/` glob later if wanted;
   move the files rather than widening the glob.
 - After any catalog change that affects ids or published limits: `node scripts/opencode-provider.mjs`,
