@@ -1,5 +1,5 @@
 // Per-model limits published at https://freepi.ai/models/compare (captured
-// 2026-11-29). Fetched live by upstream.ts; this snapshot only serves when
+// 2026-12-07). Fetched live by upstream.ts; this snapshot only serves when
 // the page is unreachable, so numbers may lag until the next successful fetch.
 
 export interface ModelLimits {
@@ -10,22 +10,24 @@ export interface ModelLimits {
 /** Slug -> limits. Only models the compare table documents with numbers;
  * the rest fall back to the settings value. */
 export const MODEL_LIMITS_SNAPSHOT: Record<string, ModelLimits> = {
-  "deepseek-v4.1-flash": { contextWindow: 1_048_576, maxOutput: 393_216 },
-  "glm-5.3-flash": { contextWindow: 1_048_576, maxOutput: 943_717 },
+  "amazon-ergo-1.0": { contextWindow: 1_048_576, maxOutput: 131_072 },
+  "deepseek-v4.1-flash": { contextWindow: 1_048_576, maxOutput: 384_000 },
   "deepseek-v4-pro": { contextWindow: 1_048_576, maxOutput: 393_216 },
   "gemini-4-carbon": { contextWindow: 1_048_576, maxOutput: 943_718 },
   "gemini-4-hydrogen": { contextWindow: 1_048_576, maxOutput: 943_718 },
   "gemini-4-neon": { contextWindow: 1_048_576, maxOutput: 943_718 },
+  "glm-5.3-flash": { contextWindow: 1_048_576, maxOutput: 131_072 },
+  "glm-5.4": { contextWindow: 1_048_576, maxOutput: 943_718 },
   "gpt-6.2-astra": { contextWindow: 1_050_000, maxOutput: 128_000 },
-  "gpt-oss-20b": { contextWindow: 131_072, maxOutput: 65_536 },
+  "gpt-oss-20b": { contextWindow: 131_072, maxOutput: 117_964 },
   "hy4-flash": { contextWindow: 1_048_576, maxOutput: 65_536 },
   "inkling-2-mini": { contextWindow: 1_048_576, maxOutput: 65_536 },
   "kimi-k3.1-pro": { contextWindow: 1_048_576, maxOutput: 943_718 },
   "ling-3.0-flash": { contextWindow: 262_144, maxOutput: 32_768 },
   "ling-3.1-flash": { contextWindow: 1_048_576, maxOutput: 262_144 },
   "mimo-v2.6-flash": { contextWindow: 1_048_576, maxOutput: 131_072 },
+  "qwen-4-35b-a3b": { contextWindow: 1_048_576, maxOutput: 65_536 },
   "qwen3.7-flash": { contextWindow: 1_000_000, maxOutput: 65_536 },
-  "solar-mini-4": { contextWindow: 524_288, maxOutput: 131_072 },
   "solar-pro-4": { contextWindow: 524_288, maxOutput: 131_072 },
 };
 
@@ -34,6 +36,7 @@ export const MODEL_LIMITS_SNAPSHOT: Record<string, ModelLimits> = {
  * names its pages; the two rows whose display name does not slugify to the
  * real id are pinned here (verified against the /models/<slug>.md pages). */
 const NAME_SLUG_OVERRIDES: Record<string, string> = {
+  "Amazon Ergo": "amazon-ergo-1.0",
   "MiMo V2.6 Flash (Xiaomi)": "mimo-v2.6-flash",
   "Qwen 3.7 Flash": "qwen3.7-flash",
 };
