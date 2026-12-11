@@ -152,7 +152,12 @@ function hostModels(catalog: Catalog | null, settings: Settings): ProviderModel[
 
 /** Quota for a token, from the daemon (which owns the account reads). */
 async function quotaOrUnavailable(daemon: Daemon, token: string): Promise<QuotaView> {
-  const view = await daemon.client.quota(token);
+  let view: QuotaView | null = null;
+  try {
+    view = await daemon.client.quota(token);
+  } catch {
+    view = null;
+  }
   if (view) return view;
   return {
     ok: false,

@@ -63,7 +63,7 @@ export class DaemonClient {
   private async request(path: string, init?: RequestInit): Promise<Response> {
     return fetch(`http://127.0.0.1:${this.port}${path}`, {
       ...init,
-      signal: AbortSignal.timeout(this.timeoutMs),
+      signal: init?.signal ?? AbortSignal.timeout(this.timeoutMs),
     });
   }
 

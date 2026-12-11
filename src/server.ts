@@ -5,7 +5,14 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
-import { CATALOG_REFRESH_MS, JSON_TURN_MAX_MS, SERVICE, STREAM_IDLE_MAX_MS, STREAM_TURN_MAX_MS } from "./config.ts";
+import {
+  CATALOG_REFRESH_MS,
+  JSON_TURN_MAX_MS,
+  MAX_BODY_BYTES,
+  SERVICE,
+  STREAM_IDLE_MAX_MS,
+  STREAM_TURN_MAX_MS,
+} from "./config.ts";
 import { ResponseCache } from "./cache.ts";
 import { StreamTransform, sseFrame, sseJson } from "./repair.ts";
 import { PromptCacheMeter } from "./telemetry.ts";
@@ -15,11 +22,9 @@ import { Upstream } from "./upstream.ts";
 import { defaultSettings, mergeSettings, type Settings } from "./settings.ts";
 import { providerModels } from "./models.ts";
 
-/** Request bodies larger than this are rejected: huge prompts should not
- * occupy process memory indefinitely. Overridable so a test (or a host with
- * tighter memory) does not have to push 32 MiB to prove the rejection. */
-const MAX_BODY_BYTES = Number(process.env.FREEPI_MAX_BODY_BYTES || 32 * 1024 * 1024);
-/** Hard cap on bytes drained after a body was rejected. Draining lets the 413
+/** Request bodies larger than MAX_BODY_BYTES are rejected: huge prompts should
+ * not occupy process memory indefinitely.
+ * Hard cap on bytes drained after a body was rejected. Draining lets the 413
  * reach the client (returning mid-iteration destroys the socket); the cap keeps
  * a hostile body from holding the connection open forever. */
 const MAX_DRAIN_BYTES = Math.max(MAX_BODY_BYTES * 2, 1 << 20);
@@ -29,7 +34,7 @@ export function createCtx(settings: Settings = defaultSettings()): Ctx {
     settings,
     upstream: new Upstream(settings.baseUrl),
     state: { sessionId: crypto.randomUUID(), startedAt: Date.now() },
-    cache: new ResponseCache(settings.cache),
+    cache: new ResponseCache({ ...settings.cache, scope: settings.baseUrl }),
     promptCache: new PromptCacheMeter(),
   };
 }
@@ -325,12 +330,23 @@ async function completions(req: IncomingMessage, res: ServerResponse, ctx: Ctx):
   }
 
   if (run.hit) {
-    res.writeHead(run.payload.status, {
+    const headers = {
       "content-type": run.payload.ctype,
       "cache-control": "no-cache",
       "x-freepi-cache": `hit-${run.layer}`,
-      "content-length": run.payload.body.byteLength,
-    });
+    };
+    if (run.payload.ctype.includes("event-stream")) {
+      // The stored body is raw upstream bytes. Re-emit it through a fresh
+      // transform so a hit delivers exactly the frames a miss does: buffered/
+      // repaired tool calls, an incomplete_stream frame when upstream never
+      // finished, ASCII-escaped JSON, and the terminating [DONE].
+      const transform = new StreamTransform();
+      const frames = [...transform.chunk(run.payload.body), ...transform.finish()];
+      res.writeHead(run.payload.status, headers);
+      res.end(frames.join(""));
+      return;
+    }
+    res.writeHead(run.payload.status, { ...headers, "content-length": run.payload.body.byteLength });
     // Zero-copy view: the payload is already a Buffer-backed Uint8Array.
     const { buffer, byteOffset, byteLength } = run.payload.body;
     res.end(Buffer.from(buffer, byteOffset, byteLength));

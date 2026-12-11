@@ -267,7 +267,7 @@ export class StreamTransform {
       if (call.id) toolCall.id = call.id;
       out.push(sseFrame({
         object: "chat.completion.chunk",
-        choices: [{ index, delta: { tool_calls: [toolCall] }, finish_reason: null }],
+        choices: [{ index: this.finishIndex, delta: { tool_calls: [toolCall] }, finish_reason: null }],
       }));
     }
     const finish: Record<string, unknown> = {

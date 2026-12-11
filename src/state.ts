@@ -12,6 +12,8 @@ import { clampReasoning, isStarved, nextLowerEffort } from "./repair.ts";
 export interface PluginState {
   sessionId: string;
   startedAt: number;
+  /** In-flight rotation shared by concurrent turns; never persisted. */
+  rotation?: Promise<string>;
 }
 
 export interface Ctx {
@@ -67,12 +69,23 @@ export function isSessionTooLong(status: number, body: string): boolean {
 }
 
 export async function rotateSession(state: PluginState, reason: string): Promise<string> {
+  // Single-flight: concurrent turns that both saw a spent id must share one
+  // rotation, or the second would retire the session the first just started.
+  if (state.rotation) return state.rotation;
   const previous = state.sessionId;
-  const id = crypto.randomUUID();
-  state.sessionId = id;
-  await persistSessionId(id);
-  console.warn(`[freepi-plugin] upstream session rotated (${reason}); retired ${previous}`);
-  return id;
+  const rotation = (async () => {
+    const id = crypto.randomUUID();
+    state.sessionId = id;
+    await persistSessionId(id);
+    console.warn(`[freepi-plugin] upstream session rotated (${reason}); retired ${previous}`);
+    return id;
+  })();
+  state.rotation = rotation;
+  try {
+    return await rotation;
+  } finally {
+    if (state.rotation === rotation) delete state.rotation;
+  }
 }
 
 export interface SessionCompletion {
@@ -119,13 +132,18 @@ export async function completeWithSessionRetry(
     return ctx.upstream.completions(jwt, clamped, signal, { sessionId, turnId, gravityContext: gravity });
   };
 
-  const first = await send(ctx.state.sessionId);
+  const sentId = ctx.state.sessionId;
+  const first = await send(sentId);
   if (!first.ok) {
     const text = await first.text().catch(() => "");
     if (!isSessionTooLong(first.status, text)) {
       return { upstream: replayed(first, text), sessionId: ctx.state.sessionId, retried: false };
     }
-    const sessionId = await rotateSession(ctx.state, `upstream ${first.status}: ${text.slice(0, 120)}`);
+    // A concurrent turn may already have rotated past the id this turn used;
+    // rotating again would retire the fresh session for nothing.
+    const sessionId = ctx.state.rotation || ctx.state.sessionId === sentId
+      ? await rotateSession(ctx.state, `upstream ${first.status}: ${text.slice(0, 120)}`)
+      : ctx.state.sessionId;
     return { upstream: await send(sessionId), sessionId, retried: true };
   }
   // Starvation recovery: only a NON-stream JSON turn can be retried — an SSE

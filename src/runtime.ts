@@ -8,9 +8,9 @@
 // that a host pinning a fixed baseURL could disagree with. Port probing made
 // that worse, so the port is now exact and published in server.json.
 
-import { open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { statSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { SERVER_STATE_PATH, SPAWN_TIMEOUT_MS } from "./config.ts";
@@ -118,6 +118,9 @@ async function connectExisting(): Promise<Daemon | null> {
 }
 
 async function acquireSpawnLock(): Promise<() => Promise<void>> {
+  // A fresh install has no DATA_DIR yet: without it the first `open(..., "wx")`
+  // fails with ENOENT, which the retry loop below would read as "locked".
+  await mkdir(dirname(SPAWN_LOCK_PATH), { recursive: true });
   const deadline = Date.now() + SPAWN_LOCK_STALE_MS;
   for (;;) {
     try {
@@ -127,7 +130,13 @@ async function acquireSpawnLock(): Promise<() => Promise<void>> {
       return async () => {
         await rm(SPAWN_LOCK_PATH, { force: true });
       };
-    } catch {
+    } catch (e) {
+      // ENOENT means the directory vanished underneath us, not that a peer
+      // holds the lock; only EEXIST does.
+      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") {
+        await mkdir(dirname(SPAWN_LOCK_PATH), { recursive: true });
+        continue;
+      }
       // A crashed spawner leaves the lock behind; age it out on the wall clock.
       try {
         const { mtimeMs } = await stat(SPAWN_LOCK_PATH);

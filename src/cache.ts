@@ -24,6 +24,9 @@ export interface CacheOptions {
   /** Disk tier directory; null keeps the cache in memory only. */
   dir?: string | null;
   now?: () => number;
+  /** Extra key partition fixed at construction: the upstream baseUrl. Bodies a
+   * different upstream produced must never be replayed here. */
+  scope?: string;
 }
 
 export type CacheRun =
@@ -68,7 +71,7 @@ interface DiskIndex {
   entries: Record<string, { size: number; createdAt: number; status: number; ctype: string }>;
 }
 
-const HASH_PREFIX = "v2\n";
+const HASH_PREFIX = "v3\n";
 /** How long a cache index lock may be held before another process breaks it. */
 const LOCK_TIMEOUT_MS = 5_000;
 
@@ -122,6 +125,8 @@ export class ResponseCache {
   private maxBytes: number;
   private readonly now: () => number;
   private readonly dir: string | null;
+  /** Hash domain fixed at construction (the upstream baseUrl); see key(). */
+  private readonly scopePrefix: string;
   private readonly entries = new Map<string, Entry>();
   /** Response metadata for disk entries, which carry no payload until read. */
   private readonly status = new Map<string, number>();
@@ -150,6 +155,7 @@ export class ResponseCache {
     this.maxBytes = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : 32 * 1024 * 1024;
     this.now = opts?.now ?? Date.now;
     this.dir = opts?.dir === undefined ? CACHE_DIR : opts.dir;
+    this.scopePrefix = opts?.scope ?? "";
     this.loaded = this.dir ? this.loadDisk() : Promise.resolve();
   }
 
@@ -184,9 +190,12 @@ export class ResponseCache {
       return null;
     }
     // Hash the scope rather than embedding it: file names are the key, and a
-    // bearer token must never appear in a path.
-    const scopeHash = scope
-      ? createHash("sha256").update(scope).digest("hex").slice(0, 16)
+    // bearer token must never appear in a path. The constructor's prefix (the
+    // upstream baseUrl) is hashed with it, so two daemons sharing CACHE_DIR
+    // cannot cross-replay bodies from different upstreams.
+    const combined = this.scopePrefix ? `${this.scopePrefix}|${scope}` : scope;
+    const scopeHash = combined
+      ? createHash("sha256").update(combined).digest("hex").slice(0, 16)
       : "shared";
     return createHash("sha256")
       .update(`${HASH_PREFIX}${scopeHash}\n${JSON.stringify(canonical(normalizeForCache(parsed)))}`)
