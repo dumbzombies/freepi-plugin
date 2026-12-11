@@ -611,3 +611,82 @@ container on hostinger (atomic swap + validate) and verified live: `hermes
 freepi models` prints sizes, `hermes -z -m freepi/deepseek-v4.1-flash` returns a
 real completion. When the TS snapshot changes, mirror the edit — the two files
 have no shared source; a diff between them is a stale snapshot, not a bug.
+
+## 2026-12-07 — catalog refresh: qwen4-35b-a3b was missing, snapshot had drifted
+
+Live `/client-version` now lists **31** models, the `/models.md` page has the same 31 (+ the
+`compare` link, so 32 regex hits). The 11 default-visible ids are unchanged in count but one is
+new: **`qwen4-35b-a3b` ("✨ Qwen 4 35B A3B", freed 2026-12-04)**. opencode still showed 10 because
+its provider block is static — that was the missing model.
+
+Three separate defects, all from the same page drift:
+
+1. **opencode static block was stale.** `node scripts/opencode-provider.mjs` already emitted 11
+   models; both `~/.config/opencode/opencode.jsonc` and
+   `~/projects/freepi-opencode-plugin/opencode.jsonc.example` were patched from that output. The
+   sibling suite's id-parity test catching this is *not* enough on its own — it compares ids only,
+   so stale `limit` numbers pass. Patch both files whenever the generator output changes.
+2. **`MODEL_LIMITS_SNAPSHOT` had drifted from the live compare page.** Real changes:
+   `deepseek-v4.1-flash` maxOutput 393_216 → 384_000, `glm-5.3-flash` 943_717 → 131_072,
+   `gpt-oss-20b` 65_536 → 117_964; **`solar-mini-4` now prints "—"** (no published numbers, falls
+   back to 200k/32k); new keys `amazon-ergo-1.0`, `glm-5.4`, `qwen-4-35b-a3b`.
+   `particle` stays "—".
+3. **`amazon-ergo-1.0` was unreachable by any name.** Its page row is "Amazon Ergo", which slugs to
+   `amazon-ergo`, and `matchLimits` is alphanumeric-exact so it can never bridge `amazon-ergo` →
+   `amazon-ergo-1.0`. Fixed with a `NAME_SLUG_OVERRIDES` entry ("Amazon Ergo" → `amazon-ergo-1.0`).
+
+Gotchas worth keeping:
+
+- **`qwen4-35b-a3b` needs no override.** The page row's emoji prefix is stripped by
+  `slugFromName`'s `[^a-z0-9.]+`, so it lands on `qwen-4-35b-a3b` and `matchLimits`'
+  punctuation-insensitive pass bridges it to the real id. Adding an override for it is a no-op —
+  do not "fix" it.
+- Snapshot keys should mirror the *page slug* for normal rows and the *override target* for the
+  rest. A snapshot or override keyed on something `matchLimits` cannot reach is dead weight.
+- Regression proof for this pass: revert the snapshot numbers and `test/models-limits.test.mjs`
+  "shipped snapshot agrees with the captured page rows" fails; the fixture `PAGE` is refreshed
+  from the live page, so it must be re-captured in the same commit as the snapshot.
+
+Verification run: `npm test` 77/77 pass; daemon restarted (`sv restart freepi-loopback`, pid 25599);
+`/v1/models` returns 11 with the corrected numbers; `omp models freepi` shows 11;
+`opencode models` lists `freepi/qwen4-35b-a3b`; sibling opencode suite 3/3; hermes
+`python3 -m unittest tests.test_plugin` 6/6.
+
+**Hermes mirror updated in the same pass** (`~/projects/freepi-hermes-plugin/model_limits.py`):
+snapshot + `_NAME_SLUG_OVERRIDES` are byte-for-byte the TS values. Cross-checked: parsing the live
+page with the Python parser yields zero drift against the Python snapshot.
+
+## 2026-12-07 — bug-hunt fixes landed
+
+Seven findings from the adversarial pass are fixed; each had a real failure mode, all now covered by
+`test/regressions/`.
+
+- **BUG-1 spawn-lock ENOENT.** `acquireSpawnLock` in `src/runtime.ts` opened `server.json.lock` with
+  `wx` but did not ensure its parent directory existed; a first-ever daemon spawn on a fresh data dir
+  failed ENOENT. Fix: `mkdir(dir, { recursive: true })` before the open.
+- **BUG-7 numeric env not validated.** `Number(env.X)` returned `NaN`/`Infinity` straight into ports,
+  byte caps and TTLs. `src/config.ts` gained `numEnv(name, fallback, { min, max })`; `server.ts` now
+  imports `MAX_BODY_BYTES` from `config.ts` instead of re-reading the env. Bad values fall back, they
+  do not propagate.
+- **BUG-2 cache hit replayed a pre-transform body.** Stored SSE bodies are the *pre*-`StreamTransform`
+  shape; a hit used to write them verbatim, so a streamed client saw unmodified frames. Cache hits now
+  re-run `StreamTransform` for `text/event-stream` bodies (`src/server.ts`). `HASH_PREFIX` became `v3`
+  and the key scope now includes `baseUrl` (`src/cache.ts`, `createCtx` passes `scope: settings.baseUrl`).
+  Do not add another prefix-free key path; the baseUrl guard is what keeps a loopback `baseUrl` change
+  from serving another endpoint's bodies.
+- **BUG-3 parallel tool calls overwrote the choice index.** In `src/repair.ts` the index flipped to the
+  last tool call's index; it now keeps the finish reason's `finishIndex` across parallel calls.
+- **BUG-4 `DaemonClient.request` ignored the caller signal.** `src/api.ts` now composes the caller's
+  `AbortSignal` with its own timeout rather than only the internal one.
+- **BUG-6 `quotaOrUnavailable` let a `quota()` throw escape.** `src/index.ts` catches and renders the
+  unavailable state; a dead upstream must not crash the command.
+- **BUG-5 session rotation was not single-flight.** Concurrent callers could rotate twice (two fresh
+  sessions, one lease lost). `src/state.ts` now holds `state.rotation` as the in-flight promise and
+  every caller awaits the same rotation.
+
+Regression tests live in `test/regressions/` (**17 tests**) and are **not** in the `npm test` glob
+(`test/*.test.mjs`). Run them with `node --test test/regressions/*.test.mjs`. If they are ever folded
+into the glob, move the files into `test/` root rather than widening the glob to `test/**/*.test.mjs`
+(disk-cache tests assume sibling-only discovery).
+
+Verification for this pass: `npm test` 77/77, `node --test test/regressions/*.test.mjs` 17/17.

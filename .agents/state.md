@@ -7,7 +7,8 @@ Provide free-pi (freepi.ai) as a native provider in pi, omp, pi-bolt (one extens
 login, quota/status commands, credit-code redemption (`/redeem`), an OpenAI-compatible API that
 preserves ad billing, session rotation and exact-response caching, and per-model published
 context/output limits — running safely beside every other loopback plugin on the box
-(mistral-vibe 8790-8799, minimax-plan 8897, purge-pro 8474). Last commit: `70d46b2`.
+(mistral-vibe 8790-8799, minimax-plan 8897, purge-pro 8474). Last commit: `8cf62a8` plus the
+uncommitted catalog-refresh and bug-hunt changes.
 
 ## Architecture
 
@@ -24,98 +25,119 @@ port is a hard error naming the fix.
 
 ## Progress
 
-### Per-model limits (2026-11-29, verified live)
+### Bug-hunt fixes (2026-12-07, verified)
 
-- `src/model-limits.ts` — `MODEL_LIMITS_SNAPSHOT` (captured from
-  https://freepi.ai/models/compare, equal to the live page at capture time), `parseLimitsTable()`
-  (parse-only; throws on a page with zero parsable rows so the old map survives), `matchLimits()`
-  (exact slug, then punctuation-insensitive; non-string ids → null, never throws).
+All 8 bug-hunt findings are fixed and verified: `npm test` **77/77**,
+`node --test test/regressions/*.test.mjs` **17/17**.
+
+- **BUG-1** `acquireSpawnLock` creates the data dir (`mkdir` recursive) before opening the lock —
+  no more ENOENT on a fresh data dir (`src/runtime.ts`).
+- **BUG-7** numeric env goes through `numEnv()` with range clamps (`src/config.ts`); `server.ts`
+  imports `MAX_BODY_BYTES` from config instead of re-reading env.
+- **BUG-2** cache hits re-run `StreamTransform` for SSE bodies (`src/server.ts`); `HASH_PREFIX`
+  bumped to `v3` and the key scope now includes `baseUrl` (`src/cache.ts`, `createCtx` passes
+  `scope: settings.baseUrl`).
+- **BUG-3** parallel tool calls keep the finish reason's choice index (`src/repair.ts`).
+- **BUG-4** `DaemonClient.request` honors the caller's `AbortSignal` (`src/api.ts`).
+- **BUG-6** `quotaOrUnavailable` catches `quota()` throws (`src/index.ts`).
+- **BUG-5** session rotation is single-flight via the `state.rotation` promise (`src/state.ts`).
+
+Regression tests live in `test/regressions/` (17 tests) and are **not** in the `npm test` glob
+(`test/*.test.mjs`); run them separately.
+
+### Catalog refresh (2026-12-07, verified live)
+
+- Live catalog: **31 models**; `/v1/models` and both hosts expose **11** by default
+  (`showPremium=false`). The newly visible one is **`qwen4-35b-a3b`** (1M / 65,536).
+- `src/model-limits.ts` — `MODEL_LIMITS_SNAPSHOT` re-captured from https://freepi.ai/models/compare:
+  `deepseek-v4.1-flash` 384_000 output, `glm-5.3-flash` 131_072, `gpt-oss-20b` 117_964;
+  added `amazon-ergo-1.0`, `glm-5.4`, `qwen-4-35b-a3b`; dropped `solar-mini-4` (page now prints
+  "—", so it uses the 200k/32k legacy fallback).
+- `NAME_SLUG_OVERRIDES` gained `"Amazon Ergo" → "amazon-ergo-1.0"`; `matchLimits` cannot bridge
+  those two slugs (alphanumeric-exact). `Qwen 4 35B A3B` needs no override — the emoji is stripped
+  and the punctuation-insensitive pass bridges `qwen-4-35b-a3b` to the real id.
+- opencode: `node scripts/opencode-provider.mjs` now emits 11 models; both
+  `~/.config/opencode/opencode.jsonc` and
+  `~/projects/freepi-opencode-plugin/opencode.jsonc.example` patched from it (per-model `limit`
+  refreshed; sibling test compares ids only, so numbers need the patch).
+- hermes mirror: `~/projects/freepi-hermes-plugin/model_limits.py` snapshot and overrides match the
+  TS values; parsing the live page with the Python parser shows zero drift.
+
+### Per-model limits (mechanism, 2026-11-29)
+
+- `parseLimitsTable()` parse-only; throws on a page with zero parsable rows so the old map survives.
+  `matchLimits()` exact slug, then punctuation-insensitive; non-string ids → null.
 - `Upstream.refreshLimits()` fetches the compare page hourly (10 s bound, only when
-  `baseUrl === "https://api.freepi.ai"` so tests stay network-free); `refreshCatalog()` adopts the
-  map in the background and stamps each `CatalogModel` with `contextWindow`/`maxOutput` (null when
-  the page prints "—").
-- `providerModels()` resolution: settings override ?? per-model published ?? legacy 200k/32k;
-  seeds resolve against the snapshot the same way.
-- `models.contextWindow` / `models.maxTokens` are now global overrides, default **null**. The old
-  settings.json had persisted `200000/32768` as literal values; cleared to null (would have
-  silently defeated per-model limits otherwise). `none|auto|null|""` clears via
-  `/freepi config set`.
+  `baseUrl === "https://api.freepi.ai"`); `refreshCatalog()` adopts it in the background and stamps
+  each `CatalogModel` with `contextWindow`/`maxOutput` (null when the page prints "—").
+- `providerModels()` resolution: settings override ?? per-model published ?? legacy 200k/32k.
+  `models.contextWindow` / `models.maxTokens` are global overrides, default **null**.
 - `/v1/models` includes `context_window` / `max_output_tokens`.
-- Name→slug edge cases pinned in `NAME_SLUG_OVERRIDES`: "MiMo V2.6 Flash (Xiaomi)" →
-  `mimo-v2.6-flash`, "Qwen 3.7 Flash" → `qwen3.7-flash`.
-- opencode: generator block carries per-model `limit`; both
-  `~/projects/freepi-opencode-plugin/opencode.jsonc.example` and `~/.config/opencode/opencode.jsonc`
-  patched to the live numbers (sibling test checks ids only).
 
 ### Core (`src/`)
 
-- `config.ts` (env + paths + LIMITS_URL + turn deadlines), `upstream.ts` (catalog, limits,
-  completions, ads, bounded account reads), `token.ts` (device login), `state.ts`, `cache.ts`
-  (memory + shared disk tier), `gravity.ts`, `settings.ts`, `visibility.ts`, `server.ts`
-  (`startServer`, `/healthz`, `/v1/models` with limits, `/v1/redeem`), `model-limits.ts`.
-- `api.ts` — `DaemonClient` (`health`/`catalog`/`quota`/`applySettings`), `assertOurServer`.
-- `runtime.ts` — `ensureDaemon` (connect-or-spawn under a 30 s lock), `resolveRuntime`,
-  `effectiveSettings`, `saveAndApply`.
-- `format.ts`, `models.ts` (`providerModels` — single source for host registration and
-  `/v1/models`), `repair.ts` (vibe-spec transport hardening), `index.ts` (extension entry:
-  provider `freepi`, `/freepi` subcommands incl. redeem, `freepi_quota`/`freepi_redeem` tools).
-- Default-visible models: 10 via `visibility.ts`.
+- `config.ts` (`numEnv`-validated env), `upstream.ts` (catalog, limits, completions, ads, bounded
+  account reads), `token.ts`, `state.ts` (single-flight `rotation` promise), `cache.ts` (memory +
+  shared disk tier, `HASH_PREFIX` v3, `baseUrl` in scope), `gravity.ts`, `settings.ts`,
+  `visibility.ts`, `server.ts` (`/healthz`, `/v1/models`, `/v1/redeem`, SSE cache hits
+  re-transformed), `model-limits.ts`, `api.ts` (`DaemonClient`, caller-signal-aware `request`,
+  `assertOurServer`), `runtime.ts` (`ensureDaemon`, `resolveRuntime`, `effectiveSettings`,
+  `saveAndApply`, lock dir creation), `format.ts`, `models.ts`, `repair.ts` (parallel tool calls
+  keep `finishIndex`), `index.ts` (provider `freepi`, `/freepi` subcommands incl. redeem,
+  `freepi_quota`/`freepi_redeem` tools, `quotaOrUnavailable` catches throws).
+- Default-visible models: 11 via `visibility.ts` (4 free-flag + 7 allowance-spending).
 
 ### Daemon lifecycle (`scripts/serve.mjs`)
 
 Exit codes: 0 clean shutdown or our daemon already answers; 1 foreign listener or startup failure.
 `server.json` probed before binding; bind conflict disambiguated by `/healthz`; uncaught
-exceptions remove state (pid-guarded) and exit 1.
+exceptions/rejections remove state (pid-guarded) and exit 1. A live daemon on another port wins over
+`settings.port`.
 
 ### Passthrough contract (unchanged)
 
 429 `retry-after` passthrough; client-disconnect aborts the upstream turn; 10 min JSON / 60 min
 stream deadlines → 504; stream idle watchdog → SSE `stream_idle_timeout` frame + `[DONE]`;
 `reasoning_effort` clamped upstream-only (cache key untouched); starvation retry one rung lower
-(non-stream only); SSE-shaped misses through `StreamTransform`.
+(non-stream only); SSE-shaped misses through `StreamTransform` (and hits too, since BUG-2).
 
-### Hosts (verified)
+### Hosts (verified 2026-12-07)
 
-- omp: reinstalled 2026-11-29 via `omp plugin uninstall freepi-plugin` +
-  `omp plugin install ~/projects/freepi-plugin` (dev link — `src/` edits need only a restart);
-  `omp models freepi` shows `freepi (10)` with the published per-model limits; completions through
-  the daemon return 200 (ad cycle awaited).
-- opencode: static provider + runit service; `opencode models` lists the freepi ids from the
-  patched config (re-verified 2026-11-29).
-- hermes: `~/projects/freepi-hermes-plugin`; live registration unverified (no `hermes` binary).
-- pi / pi-bolt: `pi-bolt install <dir> --approve`; registration verified.
+- omp: dev link to this checkout; `omp models freepi` → `freepi (11)` with the refreshed numbers.
+- opencode: static provider + runit service; `opencode models` lists all 11 freepi ids including
+  `freepi/qwen4-35b-a3b`.
+- hermes: `~/projects/freepi-hermes-plugin`; Python suite 6/6; live registration proven on the
+  hostinger box earlier, not re-probed today.
+- pi / pi-bolt: `pi-bolt install <dir> --approve`; registration verified earlier.
 
 ### Tests
 
-`npm test` → **77 pass, 0 fail** (`node --test test/*.test.mjs`, no network, no credits).
-New: `test/models-limits.test.mjs` (parser cells 5/6, dash rows skipped, slug overrides,
-snapshot-vs-page agreement, per-model vs override vs fallback resolution, null round-trip through
-`mergeSettings`, `matchLimits` fuzz cases). Sibling repo suite: 3/3.
-
-Not covered by `npm test`: `scripts/*.mjs` (hand-smoked).
-
-### Cache invariants (keep these)
-
-- `drain()` returns `null` for `!src.cacheable`; key hashes the JWT, never embeds it.
-- Index writes take `index.lock` (5 s wall-clock staleness); temp names carry pid + UUID.
-- Trim before `writeDisk`; bodies unlinked only by `writeIndex`; tombstones timestamped.
+`npm test` → **77 pass, 0 fail**. Regression suite `node --test test/regressions/*.test.mjs` →
+**17 pass**. `test/models-limits.test.mjs`'s `PAGE` fixture is a capture of the live compare page; it
+must be re-captured whenever the snapshot changes, or "shipped snapshot agrees with the captured page
+rows" fails by design. Sibling suites: opencode 3/3, hermes 6/6. `scripts/*.mjs` are not covered by
+`npm test` (hand-smoked).
 
 ## Blockers
 
 - **Completions still return `unauthorized` upstream** (carried); quota and redeem authenticate
   fine with the same token — completion-scoped rejection.
-- **Promo code geo gate survives a US exit** (carried): `not_redeemable` despite verified US
-  egress; eligibility likely stamped at signup. Remaining lever: redeem from the GitHub account
-  the email addressed.
-- **hermes live registration unverified** — no `hermes` binary on this host.
-- **Upstream catalog dropped `deepseek-v4-flash`** (2026-11-29): only 3 free models remain
-  (particle, deepseek-v4.1-flash, glm-5.3-flash). Seed fallback still lists it; harmless.
+- **Promo code geo gate survives a US exit** (carried): `not_redeemable`; eligibility likely stamped
+  at signup. Remaining lever: redeem from the GitHub account the email addressed.
+- **hermes registration unverified on this host** (carried): the Python plugin registers, but the
+  live hermes binary has not been re-probed here since the limits mirror.
+- **Upstream catalog dropped `deepseek-v4-flash`** (2026-11-29): seed fallback still lists it;
+  harmless.
 
 ## Next actions
 
-- Regenerate the opencode provider block after a catalog change that affects ids or published
-  limits, then patch both opencode JSONC files (generator prints only).
-- After any `src/` change that affects served behaviour: `sv restart freepi-loopback`, then check
-  a fresh pid in `server.json`.
-- If `MODEL_LIMITS_SNAPSHOT` drifts from the live page (new models with numbers), the fetch path
-  self-heals; only the snapshot needs re-capture.
+- Commit the bug-hunt fixes (`src/runtime.ts`, `src/config.ts`, `src/server.ts`, `src/cache.ts`,
+  `src/repair.ts`, `src/api.ts`, `src/index.ts`, `src/state.ts`, `test/regressions/*`) and the
+  catalog refresh (`src/model-limits.ts`, `test/models-limits.test.mjs`, opencode example, hermes
+  mirror).
+- The regression suite in `test/regressions/` can be folded into the `test/` glob later if wanted;
+  move the files rather than widening the glob.
+- After any catalog change that affects ids or published limits: `node scripts/opencode-provider.mjs`,
+  patch both opencode JSONC files, mirror `model_limits.py`.
+- After any `src/` change that affects served behaviour: `sv restart freepi-loopback`, then check a
+  fresh pid in `server.json`.
