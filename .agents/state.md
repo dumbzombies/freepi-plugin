@@ -7,7 +7,7 @@ Provide free-pi (freepi.ai) as a native provider in pi, omp, pi-bolt (one extens
 login, quota/status commands, credit-code redemption (`/redeem`), an OpenAI-compatible API that
 preserves ad billing, session rotation and exact-response caching, and per-model published
 context/output limits — running safely beside every other loopback plugin on the box
-(mistral-vibe 8790-8799, minimax-plan 8897, purge-pro 8474). Last commit: `c1d76d7`; working tree
+(mistral-vibe 8790-8799, minimax-plan 8897, purge-pro 8474). Last commit: `6456c54`; working tree
 clean.
 
 ## Architecture
@@ -24,6 +24,15 @@ static `baseURL`, so a daemon on another port would leave the host talking to a 
 port is a hard error naming the fix.
 
 ## Progress
+
+### Model auto-discovery (2026-12-11, verified)
+
+`src/model-docs.ts` + `src/model-docs.snapshot.ts` replace `src/model-limits.ts`: the daemon now
+reads the full compare table (limits, modalities, tools, reasoning, structured output, multiplier)
+on startup and every 6 h, fail-open, and `/v1/models` publishes the facts in both legacy and
+gateway-standard spellings. Verified: `npm test` 89/89, regressions 17/17,
+`node scripts/update-model-docs.mjs --check` → current (32 models), and a live daemon restart
+served `deepseek-v4.1-flash` with 1,048,576 / 943,718, text+image, all capabilities true.
 
 ### Bug-hunt fixes (2026-12-07, verified)
 
@@ -63,16 +72,34 @@ Regression tests live in `test/regressions/` (17 tests) and are **not** in the `
 - hermes mirror: `~/projects/freepi-hermes-plugin/model_limits.py` snapshot and overrides match the
   TS values; parsing the live page with the Python parser shows zero drift.
 
-### Per-model limits (mechanism, 2026-11-29)
+### Model discovery (mechanism, 2026-12-11)
 
-- `parseLimitsTable()` parse-only; throws on a page with zero parsable rows so the old map survives.
-  `matchLimits()` exact slug, then punctuation-insensitive; non-string ids → null.
-- `Upstream.refreshLimits()` fetches the compare page hourly (10 s bound, only when
-  `baseUrl === "https://api.freepi.ai"`); `refreshCatalog()` adopts it in the background and stamps
-  each `CatalogModel` with `contextWindow`/`maxOutput` (null when the page prints "—").
-- `providerModels()` resolution: settings override ?? per-model published ?? legacy 200k/32k.
-  `models.contextWindow` / `models.maxTokens` are global overrides, default **null**.
-- `/v1/models` includes `context_window` / `max_output_tokens`.
+freepi.ai publishes **no JSON catalogue**; the authoritative source is the markdown mirror
+`https://freepi.ai/models/compare.md` (the HTML page is an empty Next.js shell and parses to zero
+rows). `src/model-docs.ts` owns it:
+
+- `parseCompareTable()` (header-name keyed, not positional) yields `ModelDoc` rows with *tri-state*
+  facts: `—` stays `null`, never `false`/`0`. Handles escaped `\~24x usage`, `🔥 Free Unlimited`
+  (multiplier 0 + `freeUnlimited`), `1,048,576 tokens`, comma modality lists, and reasoning ladders
+  (`Low, medium, high` = true).
+- `ModelDocs` holds the snapshot with a 6 h TTL (`FREEPI_DOCS_REFRESH_MS`, clamped 60 s – 7 d),
+  single-flight fetches, atomic swap only after a full parse, and fail-open semantics: a timeout,
+  HTTP error or zero-row page keeps the previous snapshot and logs one stderr line.
+- `lookup(id, displayName)` order: exact slug → dots/dashes-normalised → `DOC_ALIASES`
+  (`amazon-ergo-1.0` → `amazon-ergo`, `mimo-v2.6-flash` → `mimo-v2-6-flash-xiaomi`) → normalised
+  display name → alphanumeric-only key (rescues `qwen4-35b-a3b` vs "✨ Qwen 4 35B A3B").
+- `Upstream` joins every `/client-version` row through `docs.lookup(...)`; `CatalogModel` carries
+  `inputs/vision/tools/reasoning/structured` plus `contextWindow/maxOutput` (always present, null
+  when unstated). The fetch is skipped unless `baseUrl === https://api.freepi.ai`, so tests and dev
+  stubs stay network-free.
+- `providerModels()` resolves facts as settings override → catalog/doc → legacy defaults
+  (200_000 / 32_768 / `["text"]` / tools+reasoning+structured true / vision false).
+- `/v1/models` adds `context_length`, `max_completion_tokens`, `architecture`, `capabilities`,
+  `supported_parameters`, `pricing` next to the legacy `context_window`/`max_output_tokens`.
+- `src/model-docs.snapshot.ts` is generated: `node scripts/update-model-docs.mjs` rewrites it from
+  the live page; `--check` exits 1 when the page moved on. Never hand-edit the snapshot.
+- `scripts/opencode-provider.mjs` fetches docs first and emits discovered `reasoning`,
+  `attachment` (image input) and `tool_call`.
 
 ### Core (`src/`)
 
@@ -131,16 +158,13 @@ rows" fails by design. Sibling suites: opencode 3/3, hermes 6/6. `scripts/*.mjs`
 
 ## Next actions
 
-- **Refresh the limits snapshot to the live values (pending).** `https://freepi.ai/models/compare.md`
-  on 2026-12-10 publishes `deepseek-v4.1-flash` 1,048,576 / **943,718** (snapshot: 384,000),
-  `kimi-k3.1-pro` 1,048,576 / **693,000** (snapshot: 943,718) and `savant-1.4` 1,048,576 / 384,000
-  (absent). The daemon already serves these from the live fetch; only the offline snapshot and the
-  opencode/hermes mirrors lag. Apply in order: `src/model-limits.ts` + `test/models-limits.test.mjs`
-  fixture, `node scripts/opencode-provider.mjs`, both opencode JSONC files, hermes
-  `model_limits.py`.
+- Mirror the new facts into the sibling hosts when their config is regenerated:
+  `node scripts/opencode-provider.mjs` → both opencode JSONC files (they now also carry
+  `reasoning`/`attachment`/`tool_call`), and the hermes `model_limits.py` snapshot (still only
+  context/output; it must be regenerated from `compare.md` separately).
 - The regression suite in `test/regressions/` can be folded into the `test/` glob later if wanted;
   move the files rather than widening the glob.
-- After any catalog change that affects ids or published limits: `node scripts/opencode-provider.mjs`,
-  patch both opencode JSONC files, mirror `model_limits.py`.
+- After a catalog or docs change: `node scripts/update-model-docs.mjs`, then
+  `node scripts/update-model-docs.mjs --check` must print "snapshot is current".
 - After any `src/` change that affects served behaviour: `sv restart freepi-loopback`, then check a
-  fresh pid in `server.json`.
+  fresh pid in `server.json` and a sample row from `GET /v1/models`.

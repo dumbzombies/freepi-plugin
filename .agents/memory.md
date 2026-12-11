@@ -720,3 +720,43 @@ Reported values during boot were verified against the live `.md` mirror and then
 refreshing the snapshot was not part of the requested sync; the tree is clean at session end. When
 doing that refresh, follow the documented order: snapshot + `test/models-limits.test.mjs` fixture →
 `node scripts/opencode-provider.mjs` → both opencode JSONC files → hermes `model_limits.py`.
+
+## 2026-12-11 — Auto-discovery replaces the limits snapshot
+
+`src/model-limits.ts` is gone. Its replacement is `src/model-docs.ts` (+ generated
+`src/model-docs.snapshot.ts`), which reads the *whole* compare row, not just two numbers.
+
+Why: freepi.ai has no JSON catalogue (every JSON path 404s, including `/v1/models` on the site);
+`/models/compare` is a Next.js shell that `parseCompareTable` cannot read — the only workable source
+is `https://freepi.ai/models/compare.md`. The `.md` page's HTML twin yields zero rows and the parser
+throws by design, so a capture-then-parse check is the only honest "is it current" test.
+
+Rules that produced real bugs if relaxed:
+- `—` is unknown, never false/0. Coercing it flips `vision` off for models the vendor never
+  described (Particle-1 ships dashes in every column).
+- Usage cells are escaped (`\~24x usage`) and free rows carry no number at all
+  (`🔥 Free Unlimited: limited time`) → multiplier 0 + `freeUnlimited`, not a parse failure.
+- Reasoning effort is either Yes/No or a ladder (`Low, medium, high`); a ladder is capability.
+- Parse columns by header name (the table grew columns before); only throw when zero rows parsed,
+  so a layout change keeps the old snapshot serving instead of blanking the catalogue.
+
+`ModelDocs` is fail-open and single-flight with a 6 h TTL (`FREEPI_DOCS_REFRESH_MS`): a timeout,
+non-200, or an unparsable page keeps the previous snapshot and logs one stderr line. It swaps the
+index atomically after a full parse, and fetches only when `baseUrl === "https://api.freepi.ai"` so
+tests and dev stubs never touch the network.
+
+Join order matters more than it looks: exact slug → dots/dashes-normalised → alias table
+(`amazon-ergo-1.0`→`amazon-ergo`, `mimo-v2.6-flash`→`mimo-v2-6-flash-xiaomi`) → normalised display
+name → alphanumeric-only key. The last pass is what bridges `qwen4-35b-a3b` to "✨ Qwen 4 35B A3B";
+the API id and the doc slug disagree in ways normalisation alone cannot fix.
+
+`/v1/models` now carries both spellings (`context_window`/`max_output_tokens` for opencode/LiteLLM,
+`context_length`/`max_completion_tokens` for vLLM/omp) plus `architecture`, `capabilities`,
+`supported_parameters`, `pricing`. Legacy clients keep working, new ones stop guessing.
+
+Gotcha for future edits: `MODEL_DOCS_SNAPSHOT` is generated. Run
+`node scripts/update-model-docs.mjs`; hand edits are overwritten and `--check` will flag them.
+
+Verified: `npm test` 89/89, regressions 17/17, `--check` current (32 models), live daemon after
+`sv restart freepi-loopback` serves the enriched row, and `scripts/opencode-provider.mjs` now emits
+discovered `reasoning`/`attachment`/`tool_call`.
