@@ -14,7 +14,11 @@ import { providerModels } from "../src/models.ts";
 import { Upstream } from "../src/upstream.ts";
 
 const settings = await loadSettings();
-const catalog = await new Upstream(settings.baseUrl).refreshCatalog();
+const upstream = new Upstream(settings.baseUrl);
+// Fetch the published docs first so a regenerated block carries the live
+// context/output numbers and modalities instead of the offline snapshot.
+await upstream.refreshDocs();
+const catalog = await upstream.refreshCatalog();
 const models = providerModels(catalog, settings);
 
 const block = {
@@ -23,9 +27,10 @@ const block = {
   options: { baseURL: `http://127.0.0.1:${settings.port}/v1`, apiKey: "freepi" },
   models: Object.fromEntries(models.map((m) => [m.id, {
     name: m.name,
-    reasoning: true,
-    attachment: false,
-    tool_call: true,
+    reasoning: m.reasoning,
+    // opencode only distinguishes text from image attachment here.
+    attachment: m.inputs.includes("image"),
+    tool_call: m.tools,
     limit: { context: m.contextWindow, output: m.maxTokens },
     cost: { input: 0, output: 0 },
   }])),

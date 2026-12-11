@@ -7,15 +7,16 @@ import {
   ACCOUNT_READ_TIMEOUT_MS,
   BASE_URL,
   CLIENT_VERSION_PATH,
+  DOCS_REFRESH_MS,
+  DOCS_URL,
   FALLBACK_CLIENT_VERSION,
-  LIMITS_URL,
   UA,
 } from "./config.ts";
-import { MODEL_LIMITS_SNAPSHOT, matchLimits, parseLimitsTable } from "./model-limits.ts";
-import type { ModelLimits } from "./model-limits.ts";
+import { ModelDocs, vision } from "./model-docs.ts";
+import { MODEL_DOCS_SNAPSHOT } from "./model-docs.snapshot.ts";
 
 /** The one URL that publishes the compare table. Tests/dev point BASE_URL at
- * stubs, so the limits scrape must compare against this literal. */
+ * stubs, so the docs scrape must compare against this literal. */
 const CANONICAL_URL = "https://api.freepi.ai";
 
 /** Compare dotted versions: negative when a < b. */
@@ -41,10 +42,16 @@ export interface CatalogModel {
   unavailable?: boolean;
   section?: string;
   multiplier: number;
-  /** Per-model limits from freepi.ai/models/compare; null when the page
-   * published no numbers for this model. */
-  contextWindow?: number | null;
-  maxOutput?: number | null;
+  /** Facts joined from freepi.ai/models/compare (or the shipped snapshot).
+   * Always present; null means the page does not state it. */
+  contextWindow: number | null;
+  maxOutput: number | null;
+  /** Lower-cased modalities ("text", "image", …). */
+  inputs: string[] | null;
+  vision: boolean | null;
+  tools: boolean | null;
+  reasoning: boolean | null;
+  structured: boolean | null;
 }
 
 export interface Catalog {
@@ -96,13 +103,44 @@ export class Upstream {
   catalog: Catalog | null = null;
   private clientVersion = FALLBACK_CLIENT_VERSION;
   private readonly baseUrl: string;
+  /** Published model docs: exact facts (context, output, modalities, tools,
+   * reasoning, structured output) the API catalog does not carry. Seeded from
+   * the shipped snapshot; only the canonical backend touches the network. */
+  private readonly docs: ModelDocs;
 
   constructor(baseUrl: string = BASE_URL) {
     this.baseUrl = baseUrl;
+    this.docs = new ModelDocs(MODEL_DOCS_SNAPSHOT, {
+      url: baseUrl === CANONICAL_URL ? DOCS_URL : "",
+      ttlMs: DOCS_REFRESH_MS,
+      onError: (err) => {
+        const reason = err instanceof Error ? err.message : String(err);
+        console.warn(`[freepi-plugin] model docs refresh failed: ${reason}`);
+      },
+    });
     try {
       const saved = readFileSync(CLIENT_VERSION_PATH, "utf8").trim();
       if (VERSION_RE.test(saved) && compareVersions(saved, this.clientVersion) > 0) this.clientVersion = saved;
     } catch { /* first run */ }
+  }
+
+  get modelDocs(): ModelDocs {
+    return this.docs;
+  }
+
+  /** Force a docs refetch, but only against the real backend: a dev or stub
+   * BASE_URL has no compare page, so the request would just time out. */
+  async refreshDocs(): Promise<boolean> {
+    if (this.baseUrl !== CANONICAL_URL) return false;
+    return this.docs.refresh(true);
+  }
+
+  startDocs(): void {
+    this.docs.start(DOCS_REFRESH_MS);
+  }
+
+  stopDocs(): void {
+    this.docs.stop();
   }
 
   get version(): string { return this.clientVersion; }
@@ -143,37 +181,10 @@ export class Upstream {
     };
   }
 
-  private limitsFetchedAt = 0;
-  /** Slug -> published limits, from freepi.ai/models/compare (or the shipped
-   * snapshot when the page is unreachable). */
-  private limits: Record<string, ModelLimits> = MODEL_LIMITS_SNAPSHOT;
-
-  /** Per-model published limits; never returns a partial map. */
-  async refreshLimits(): Promise<Record<string, ModelLimits>> {
-    // Only real freepi is known to publish the page; a dev/proxy BASE_URL
-    // would just time out, so skip the fetch (tests stay network-free).
-    // Compare against the CANONICAL_URL literal, not BASE_URL: in tests
-    // BASE_URL itself is redirected to a stub.
-    if (this.baseUrl !== CANONICAL_URL) return this.limits;
-    const REFRESH_MS = 60 * 60 * 1000;
-    if (Date.now() - this.limitsFetchedAt < REFRESH_MS) return this.limits;
-    this.limitsFetchedAt = Date.now();
-    try {
-      const res = await fetch(LIMITS_URL, { headers: { "user-agent": UA }, signal: AbortSignal.timeout(10_000) });
-      if (res.ok) {
-        // Parse before adopting, so a malformed page keeps the old map.
-        this.limits = parseLimitsTable(await res.text());
-      }
-    } catch { /* keep the previous map */ }
-    return this.limits;
-  }
-
   /** GET /client-version — public; parses usage multipliers out of names.
-   * Also adopts per-model limits from the compare page (fetched in the
-   * background; until it lands the join uses the last map / shipped
-   * snapshot, so the first catalog may briefly carry snapshot numbers). */
+   * Each row is joined against the published docs (live table or shipped
+   * snapshot) so the catalog carries the facts the API omits. */
   async refreshCatalog(): Promise<Catalog | null> {
-    void this.refreshLimits();
     try {
       const res = await fetch(new URL("/client-version", this.baseUrl), {
         headers: { "user-agent": UA },
@@ -190,16 +201,20 @@ export class Upstream {
       };
       this.adoptVersion(d.latest);
       this.adoptVersion(d.min);
-      const limits = this.limits;
       const models = (d.models || []).map((m) => {
-        const found = matchLimits(limits, m.id);
+        const doc = this.docs.lookup(m.id, m.display_name ?? m.name);
         return {
           ...m,
           multiplier: Number(m.usage_x ?? /~([\d.]+)x/.exec(m.name)?.[1] ?? 1),
-          // null (not undefined) when the page publishes no numbers, so the
-          // settings-override path in providerModels distinguishes the two.
-          contextWindow: found?.contextWindow ?? null,
-          maxOutput: found?.maxOutput ?? null,
+          // null (not undefined) when a doc does not state the fact, so the
+          // settings-override path in providerModels can tell the two apart.
+          contextWindow: doc?.contextWindow ?? null,
+          maxOutput: doc?.maxOutput ?? null,
+          inputs: doc?.inputs ?? null,
+          vision: doc ? vision(doc) : null,
+          tools: doc?.tools ?? null,
+          reasoning: doc?.reasoning ?? null,
+          structured: doc?.structured ?? null,
         };
       });
       this.catalog = {

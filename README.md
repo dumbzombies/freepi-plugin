@@ -14,9 +14,17 @@ Unofficial. Not affiliated with free-pi / freepi.ai. It speaks the same backend 
 - claim a credit code from an email with `/redeem FREEPI-XXXX-XXXX` (no CLI needed)
 - keep the ad cycle, session rotation, force-upgrade gate, and exact-response cache intact
 
-Model metadata mirrors `free-pi-cli` 0.6.25: every catalog model is registered with a 200,000-token
-context window, 32,768 max output tokens, thinking enabled, and `supportsDeveloperRole: false`.
-The plugin does not invent per-model limits from other catalogs.
+Model facts come from free-pi's own documentation, not from guesses. freepi.ai publishes a markdown
+mirror of its compare page (`https://freepi.ai/models/compare.md`) — one table carrying each model's
+context window, max output, input modalities, tool calling, reasoning effort, structured output, and
+usage multiplier. The plugin fetches it automatically, joins rows to the live catalog by id (with
+normalization and a few known aliases), and caches the result. `src/model-docs.snapshot.ts` is the
+offline fallback for a cold start with no network; regenerate it after a catalog change with
+`node scripts/update-model-docs.mjs` (`--check` exits non-zero when the page moved on).
+
+Unknown facts stay unknown: a model the page documents with "—" gets the legacy defaults
+(200,000-token context, 32,768 max output, tools/reasoning/structured assumed available, text-only
+input) rather than an invented number.
 
 There is no dashboard, MCP server, or Anthropic bridge. One daemon per user (`scripts/serve.mjs`,
 spawned by the first host that needs it) owns the loopback port and publishes it in
@@ -143,8 +151,8 @@ Settings override environment defaults. `cache.*` and `ads.gravity` apply immedi
 |`models.freeOnly`|`false`|Expose only catalog models marked free|
 |`models.showPremium`|`false`|Show models that 403 without purchased premium credits|
 |`models.hidden`|empty|Comma-separated model ids to hide|
-|`models.contextWindow`|`200000`|Advertised context window|
-|`models.maxTokens`|`32768`|Advertised max output tokens|
+|`models.contextWindow`|empty|Global context-window override; empty uses each model's published number|
+|`models.maxTokens`|empty|Global max-output override; empty uses each model's published number|
 
 Environment variables below seed those defaults:
 
@@ -156,10 +164,53 @@ Environment variables below seed those defaults:
 |`FREEPI_CACHE_DIR`|`~/.freepi-plugin/cache`|Disk tier shared by every host; `off` keeps memory only|
 |`FREEPI_CACHE_TTL_MS`|`86400000`|Default cache entry lifetime (24 h)|
 |`FREEPI_BASE_URL`|`https://api.freepi.ai`|Upstream base (dev/testing)|
+|`FREEPI_DOCS_REFRESH_MS`|`21600000`|Model-docs refresh cadence (6 h); 60 s – 7 days|
 |`FREEPI_TURN_TIMEOUT_MS`|`600000`|Deadline for a non-streaming turn (504 after)|
 |`FREEPI_STREAM_TIMEOUT_MS`|`3600000`|Deadline for a streaming turn|
 |`FREEPI_MAX_BODY_BYTES`|`33554432`|Largest accepted request body (413 above)|
 |`FREEPI_NO_GRAVITY_PIXEL`|unset|`1` skips the optional Gravity attribution pixel|
+
+## Model discovery
+
+freepi.ai has no JSON model API; the facts live on the published compare page. The plugin reads
+`https://freepi.ai/models/compare.md` on startup and every `FREEPI_DOCS_REFRESH_MS` (default 6 h)
+afterwards, parses the table, and joins each row to the live catalog by id — exact slug, then a
+dots/dashes-normalized form, a small alias table for ids that drifted (`amazon-ergo-1.0` →
+"Amazon Ergo", `mimo-v2.6-flash` → "MiMo V2.6 Flash (Xiaomi)"), then the display name, and finally
+an alphanumeric-only key. The snapshot in `src/model-docs.snapshot.ts` seeds the first start so a
+host with no network still advertises real numbers.
+
+Refresh is fail-open: a timeout, HTTP error, or a page with no parseable rows is logged and
+discarded, and the previous snapshot keeps serving. Unknown cells ("—") stay unknown and fall back to
+the legacy defaults at presentation time; they are never guessed.
+
+`GET /v1/models` publishes what was discovered alongside the original fields:
+
+```json
+{
+  "id": "deepseek-v4.1-flash",
+  "object": "model",
+  "created": 1765372800,
+  "owned_by": "freepi",
+  "name": "DeepSeek V4.1 Flash (free)",
+  "free": true,
+  "multiplier": 1,
+  "context_window": 1048576,
+  "max_output_tokens": 943718,
+  "context_length": 1048576,
+  "max_completion_tokens": 943718,
+  "architecture": { "input_modalities": ["text", "image"], "output_modalities": ["text"] },
+  "capabilities": { "vision": true, "tools": true, "reasoning": true, "structured_output": true },
+  "supported_parameters": ["tools", "tool_choice", "reasoning_effort", "temperature", "top_p", "max_tokens", "stream"],
+  "pricing": { "prompt": "0", "completion": "0" }
+}
+```
+
+`context_window`/`max_output_tokens` are kept for older clients; `context_length` and
+`max_completion_tokens` are the OpenRouter-style twins. `models.contextWindow` and
+`models.maxTokens` still override everything when set. The snapshot is regenerated with
+`node scripts/update-model-docs.mjs`; `--check` exits non-zero when the live page differs, so CI can
+catch a stale fallback.
 
 ## Caching
 
@@ -258,7 +309,7 @@ Observed on 2026-11-21:
 npm test    # node --test, no credentials needed, no credits spent
 ```
 
-54 tests, all against local stubs — no network, no credits:
+Every test runs against local stubs — no network, no credits:
 
 |File|Pins|
 |---|---|
@@ -267,6 +318,7 @@ npm test    # node --test, no credentials needed, no credits spent
 |`test/server.test.mjs`, `server-auth.test.mjs`, `server-stream.test.mjs`|Health/models/401 gates, placeholder-apiKey fallback, dead-stream termination|
 |`test/server-guards.test.mjs`|Foreign `Origin`/`Host` refusal, 413 with a readable body, 400 on bad JSON, 504 on a stalled upstream|
 |`test/settings.test.mjs`|Defaults, validation, round-trip, model filters|
+|`test/model-docs.test.mjs`|Compare-page parsing (dashes stay null, escaped multipliers, ladder reasoning), id/dir-name/alias lookup, TTL and single-flight refresh, fail-open on a bad page, snapshot-seeded facts|
 |`test/cache*.test.mjs`|Key normalization, TTL, scope isolation, single-flight, cross-process merge, tombstones, lock staleness, body cleanup|
 
 ## License

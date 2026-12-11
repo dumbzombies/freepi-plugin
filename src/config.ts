@@ -21,10 +21,12 @@ export const FALLBACK_CLIENT_VERSION = "0.6.19";
 /** Catalog refresh cadence while the plugin server is alive. */
 export const CATALOG_REFRESH_MS = 10 * 60 * 1000;
 
-/** freepi.ai publishes per-model context/output limits on its compare page,
- * "refreshed automatically". Scraped into the catalog; the static snapshot in
- * src/model-limits.ts is the fallback when the page is unreachable. */
-export const LIMITS_URL = "https://freepi.ai/models/compare.md";
+/** freepi.ai serves no JSON catalogue: its compare page (markdown mirror) is
+ * the authoritative source for per-model context/output limits, modalities,
+ * tool calling, reasoning support and structured output. Scraped into the
+ * catalog; the static snapshot in src/model-docs.snapshot.ts is the offline
+ * fallback. */
+export const DOCS_URL = "https://freepi.ai/models/compare.md";
 
 /** Read a numeric env override, keeping `fallback` unless the value is a finite
  * integer inside [min, max]. A human-style value (`16MiB`, `5m`, `abc`, `0`)
@@ -39,6 +41,13 @@ function numEnv(
   const value = Number(raw);
   return Number.isInteger(value) && value >= min && value <= max ? value : fallback;
 }
+
+/** Refetch cadence for the docs page. The page is static; six hours is plenty.
+ * Bounded to [1 min, 7 days] so a typo cannot pin the refresher at 0 ms. */
+export const DOCS_REFRESH_MS = numEnv("FREEPI_DOCS_REFRESH_MS", 6 * 3600_000, {
+  min: 60_000,
+  max: 7 * 24 * 3600_000,
+});
 
 /** A completion turn that never produces a byte must not park a host forever.
  * Streaming turns legitimately run long, so the two caps differ. */

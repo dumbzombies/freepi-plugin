@@ -234,6 +234,19 @@ async function pipe(
   }
 }
 
+/** Static list of request parameters these models accept. The values are the
+ * same for every model on free-pi (the API clamps rather than rejects), so
+ * clients reading this per model get the truth without a second endpoint. */
+const SUPPORTED_PARAMETERS = [
+  "tools",
+  "tool_choice",
+  "reasoning_effort",
+  "temperature",
+  "top_p",
+  "max_tokens",
+  "stream",
+] as const;
+
 function modelsPayload(ctx: Ctx): unknown {
   const created = Math.floor((ctx.upstream.catalog?.fetchedAt ?? Date.now()) / 1000);
   // Built from the same view the host registers as its provider: when the
@@ -247,8 +260,25 @@ function modelsPayload(ctx: Ctx): unknown {
     name: m.name,
     free: m.free,
     multiplier: m.multiplier,
+    // Two spellings of the same numbers: opencode and LiteLLM read
+    // context_window/max_output_tokens; vLLM, omp and most OpenAI-compatible
+    // clients read context_length/max_completion_tokens.
     context_window: m.contextWindow,
     max_output_tokens: m.maxTokens,
+    context_length: m.contextWindow,
+    max_completion_tokens: m.maxTokens,
+    architecture: {
+      input_modalities: m.inputs,
+      output_modalities: ["text"],
+    },
+    capabilities: {
+      vision: m.vision,
+      tools: m.tools,
+      reasoning: m.reasoning,
+      structured_output: m.structured,
+    },
+    supported_parameters: SUPPORTED_PARAMETERS,
+    pricing: { prompt: "0", completion: "0" },
   }));
   return { object: "list", data };
 }
@@ -536,7 +566,10 @@ export async function startServer(settings: Settings = defaultSettings()): Promi
   }
   // Refreshing the catalog is public and cheap; the first /v1/models call
   // must not be the thing that pays for it, and a long-lived host must not
-  // keep serving a catalog that upstream has moved on from.
+  // keep serving a catalog that upstream has moved on from. The docs refresher
+  // runs alongside it: one fetch now, then per DOCS_REFRESH_MS, and every
+  // catalog rebuild joins the freshest table.
+  ctx.upstream.startDocs();
   void ctx.upstream.refreshCatalog();
   const refresh = setInterval(() => void ctx.upstream.refreshCatalog(), CATALOG_REFRESH_MS);
   refresh.unref?.();
@@ -547,6 +580,7 @@ export async function startServer(settings: Settings = defaultSettings()): Promi
     close: () => {
       const { promise, resolve } = Promise.withResolvers<void>();
       clearInterval(refresh);
+      ctx.upstream.stopDocs();
       // Keep-alive sockets from a host that only stopped asking would
       // otherwise hold close() open indefinitely.
       server.closeAllConnections?.();

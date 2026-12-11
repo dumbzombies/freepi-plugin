@@ -133,7 +133,7 @@ interface PiApi {
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 // free-pi-cli 0.6.25 declared one global window (200000) and output cap
 // (32768) for every model. Limits now come per model from the published
-// compare page (src/model-limits.ts); settings.models.contextWindow /
+// compare page (src/model-docs.ts); settings.models.contextWindow /
 // models.maxTokens remain as global overrides (null = per-model, restart).
 const MODEL_COMPAT = { supportsDeveloperRole: false };
 
@@ -141,8 +141,12 @@ function hostModels(catalog: Catalog | null, settings: Settings): ProviderModel[
   return providerModels(catalog, settings).map((m): ProviderModel => ({
     id: m.id,
     name: m.name,
-    reasoning: true,
-    input: ["text"],
+    // The docs' capabilities decide this; unknown models default to true
+    // because the API accepts reasoning_effort for every id.
+    reasoning: m.reasoning,
+    // Only modalities the host shape understands; "file"/"audio"/"video" would
+    // make the host advertise inputs it cannot serialize.
+    input: m.inputs.filter((x): x is "text" | "image" => x === "text" || x === "image"),
     cost: ZERO_COST,
     contextWindow: m.contextWindow,
     maxTokens: m.maxTokens,
