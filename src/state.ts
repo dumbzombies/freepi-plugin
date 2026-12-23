@@ -68,6 +68,23 @@ export function isSessionTooLong(status: number, body: string): boolean {
   return SESSION_EXHAUSTED.test(body);
 }
 
+// free-pi expires sessions server-side, and a completion that carries an
+// expired id comes back as 426 upgrade_required ("unofficial Freepi client…
+// set the base URL to https://inference.freepi.ai/api/v1"). That body names no
+// client version, so the forced-update replay in authedFetch cannot fix it —
+// only a fresh session id can. The version gate's 426 (which does name a
+// version) must not rotate: a new session would fail its replay all the same.
+const SESSION_REJECTED =
+  /unofficial|did not come from the (?:free-?pi )?cli|inference\.freepi\.ai/i;
+
+/** 426 whose body refuses the client itself instead of naming a required
+ * version: upstream rejected our session id, and rotating recovers. */
+export function isSessionRejected(status: number, body: string): boolean {
+  return status === 426
+    && SESSION_REJECTED.test(body)
+    && !/below the required minimum/i.test(body);
+}
+
 export async function rotateSession(state: PluginState, reason: string): Promise<string> {
   // Single-flight: concurrent turns that both saw a spent id must share one
   // rotation, or the second would retire the session the first just started.
@@ -105,7 +122,8 @@ function replayed(res: Response, body: string): Response {
 }
 
 /** Send one completion as a CLI-style turn (ad cycle + turn id). If upstream
- * says the session itself is spent, rotate and replay once on a fresh one.
+ * says the session itself is spent (or 426-rejects the id as an unofficial
+ * client), rotate and replay once on a fresh one.
  *
  * The upstream copy carries `reasoning_effort` clamped onto a level the model
  * accepts; the client's request text is never touched, so cache keys stay on
@@ -136,7 +154,7 @@ export async function completeWithSessionRetry(
   const first = await send(sentId);
   if (!first.ok) {
     const text = await first.text().catch(() => "");
-    if (!isSessionTooLong(first.status, text)) {
+    if (!isSessionTooLong(first.status, text) && !isSessionRejected(first.status, text)) {
       return { upstream: replayed(first, text), sessionId: ctx.state.sessionId, retried: false };
     }
     // A concurrent turn may already have rotated past the id this turn used;
