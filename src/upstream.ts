@@ -159,7 +159,10 @@ export class Upstream {
     if (m) this.adoptVersion(m[1]);
   }
 
-  /** Survive the forced-update gate: learn the required version, replay once.
+  /** Survive the forced-update gate: learn the required version, replay once —
+   * but only when the body actually named one. The session gate's 426 carries
+   * no version, and replaying the identical request cannot help; the caller
+   * that owns the session decides whether a retry can.
    * Every call is bounded: a caller that passes no signal gets the account-read
    * timeout, so a dead upstream cannot park a quota command forever. */
   private async authedFetch(url: URL, init: () => RequestInit): Promise<Response> {
@@ -168,7 +171,11 @@ export class Upstream {
     const res = await fetch(url, { ...first, signal });
     if (res.status !== 426) return res;
     const text = await res.text().catch(() => "");
+    const before = this.clientVersion;
     this.noteRequiredVersion(text);
+    if (this.clientVersion === before) {
+      return new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers });
+    }
     await this.refreshCatalog();
     return fetch(url, { ...init(), signal });
   }
@@ -313,7 +320,14 @@ export class Upstream {
     }));
   }
 
-  /** GET /ads/next?slot=... — 204/!ok => null. */
+  /** GET /ads/next?slot=... — 204/!ok => null.
+   *
+   * Headers must mirror free-pi-cli's authedFetch: upstream flags a session
+   * whose ad fetch lacks the CLI's ad headers, and every later completion on
+   * that session comes back 426 "unofficial Freepi client". The ad cycle runs
+   * before every turn, so one deviant fetch here poisons the whole session.
+   * The plugin carries no ad-targeting payload, so x-ad-context always takes
+   * the CLI's opt-out value ("none") — the header itself must be present. */
   async fetchAdNext(
     jwt: string,
     slot: string,
@@ -324,9 +338,11 @@ export class Upstream {
       const extra: Record<string, string> = {
         "x-session-id": sessionId,
         ...clientEnvHeaders(),
+        "x-ad-layout": "2",
+        "x-ad-context": "none",
       };
       if (opts?.turnId) extra["x-turn-id"] = opts.turnId;
-      if (opts?.trigger) extra["x-ad-trigger"] = opts.trigger;
+      if (opts?.trigger) extra["x-ad_trigger"] = opts.trigger;
       if (opts?.gravityContext) extra["x-gravity-context"] = opts.gravityContext;
       const res = await fetch(new URL(`/ads/next?slot=${encodeURIComponent(slot)}`, this.baseUrl), {
         headers: { ...this.authHeaders(jwt), ...extra },

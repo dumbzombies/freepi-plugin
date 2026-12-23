@@ -14,7 +14,7 @@ const home = mkdtempSync(join(tmpdir(), "freepi-plugin-session-"));
 process.env.HOME = home;
 process.env.FREEPI_PLUGIN_DATA_DIR = join(home, "data");
 
-const { completeWithSessionRetry, createState, isSessionTooLong } = await import("../src/state.ts");
+const { completeWithSessionRetry, createState, isSessionRejected, isSessionTooLong } = await import("../src/state.ts");
 
 /** Upstream stub that records each turn and answers from a script. */
 function fakeUpstream(replies) {
@@ -51,6 +51,42 @@ test("only a spent session is retried; every other error passes through", () => 
   // The concurrent-session cap is a different remedy: rotating would make it worse.
   assert.equal(isSessionTooLong(409, '{"error":"concurrent session limit reached"}'), false);
   assert.equal(isSessionTooLong(200, "session is too long"), false);
+});
+
+test("only the session-refusal 426 rotates; the version gate's 426 does not", () => {
+  const UNOFFICIAL =
+    '{"code":"upgrade_required","message":"You are using an unofficial Freepi client, which is not supported. '
+    + 'Switch to the real Freepi CLI (npx free-pi-cli@latest). To use Freepi from your own tool, get an API key '
+    + 'at https://freepi.ai/dashboard/api and set the base URL to https://inference.freepi.ai/api/v1."}';
+  const BELOW_MIN =
+    '{"code":"upgrade_required","message":"your free-pi-cli 0.6.19 is below the required minimum (0.6.28); '
+    + 'update with: npx free-pi-cli@latest"}';
+  assert.equal(isSessionRejected(426, UNOFFICIAL), true);
+  assert.equal(isSessionRejected(426, '{"message":"This request did not come from the Freepi CLI."}'), true);
+  // A body that names a required version is the update gate: rotating cannot help.
+  assert.equal(isSessionRejected(426, BELOW_MIN), false);
+  // The session-expiry gate only ever speaks 426.
+  assert.equal(isSessionRejected(400, UNOFFICIAL), false);
+  assert.equal(isSessionRejected(200, UNOFFICIAL), false);
+});
+
+test("a session-refusal 426 is retired and the turn replayed once", async () => {
+  const upstream = fakeUpstream([
+    { status: 426, body: '{"code":"upgrade_required","message":"You are using an unofficial Freepi client, '
+      + 'which is not supported. Switch to the real Freepi CLI."}' },
+    { status: 200, body: '{"ok":true}' },
+  ]);
+  const ctx = ctxWith(upstream);
+  const out = await completeWithSessionRetry(ctx, "jwt", "{}", new AbortController().signal);
+
+  assert.equal(out.retried, true);
+  assert.notEqual(ctx.state.sessionId, "session-1", "the refused session id was kept");
+  const chats = upstream.calls.filter((c) => c.kind === "chat");
+  assert.equal(chats.length, 2);
+  assert.equal(chats[0].sessionId, "session-1");
+  assert.equal(chats[1].sessionId, out.sessionId);
+  // The rotation is persisted: a restarted plugin must not re-adopt the dead id.
+  assert.equal((await readFile(join(home, "data", "session-id"), "utf8")).trim(), out.sessionId);
 });
 
 test("a spent session is retired and the turn replayed once", async () => {
