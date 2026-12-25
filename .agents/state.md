@@ -7,8 +7,8 @@ Provide free-pi (freepi.ai) as a native provider in pi, omp, pi-bolt (one extens
 login, quota/status commands, credit-code redemption (`/redeem`), an OpenAI-compatible API that
 preserves ad billing, session rotation and exact-response caching, and per-model published
 context/output limits — running safely beside every other loopback plugin on the box
-(mistral-vibe 8790-8799, minimax-plan 8897, purge-pro 8474). Last commit: `6456c54`; working tree
-clean.
+(mistral-vibe 8790-8799, minimax-plan 8897, purge-pro 8474). Last commit: `b7b46b8`
+(fix/ads-session-headers, pushed to `pageton/freepi-plugin`); working tree clean.
 
 ## Architecture
 
@@ -162,8 +162,8 @@ rows" fails by design. Sibling suites: opencode 3/3, hermes 6/6. `scripts/*.mjs`
 
 ## Blockers
 
-- **Completions still return `unauthorized` upstream** (carried); quota and redeem authenticate
-  fine with the same token — completion-scoped rejection.
+- **Completions still return `unauthorized` upstream** — RESOLVED 2026-12-25: the ads-header
+  mirror (`5ab49f5`) fixed it; a live `particle` turn through the restarted daemon returned 200.
 - **Promo code geo gate survives a US exit** (carried): `not_redeemable`; eligibility likely stamped
   at signup. Remaining lever: redeem from the GitHub account the email addressed.
 - **hermes registration unverified on this host** (carried): the Python plugin registers, but the
