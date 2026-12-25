@@ -4,7 +4,7 @@
 
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { SESSION_ID_PATH } from "./config.ts";
+import { ROUTE_RETRY_DELAY_MS, SESSION_ID_PATH } from "./config.ts";
 import type { Upstream, MeStats } from "./upstream.ts";
 import type { ResponseCache, CacheStats } from "./cache.ts";
 import { clampReasoning, isStarved, nextLowerEffort } from "./repair.ts";
@@ -85,6 +85,34 @@ export function isSessionRejected(status: number, body: string): boolean {
     && !/below the required minimum/i.test(body);
 }
 
+// free-pi balances the free tier across model routes, and an overloaded one
+// comes back as a 502 whose body names `route_unavailable` plus — usually — a
+// model the gateway says can take the turn instead:
+//   {"reason":"route_unavailable","suggested_model":"particle",…,
+//    "code":"upstream_error","type":"free_pi_error"}
+// That suggestion is actionable, so the plugin acts on it: replay on the
+// suggested model when it differs, or (same model) pause and replay once.
+// Only 502/503 carry it: a 4xx route refusal is a request problem, and the
+// session checks above must keep priority when a body could match both.
+
+/** The gateway's suggested model for an overloaded route, or null when this
+ * failure is not a recoverable route refusal (or names no suggestion). */
+export function suggestedRouteModel(status: number, body: string): string | null {
+  if (status !== 502 && status !== 503) return null;
+  let data: unknown;
+  try {
+    data = JSON.parse(body);
+  } catch {
+    return null;
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const rec = data as Record<string, unknown>;
+  if (rec.reason !== "route_unavailable" && rec.code !== "route_unavailable") return null;
+  return typeof rec.suggested_model === "string" && rec.suggested_model !== ""
+    ? rec.suggested_model
+    : null;
+}
+
 export async function rotateSession(state: PluginState, reason: string): Promise<string> {
   // Single-flight: concurrent turns that both saw a spent id must share one
   // rotation, or the second would retire the session the first just started.
@@ -121,9 +149,76 @@ function replayed(res: Response, body: string): Response {
   return new Response(body, { status: res.status, statusText: res.statusText, headers });
 }
 
+/** One bounded recovery for an overloaded route (`route_unavailable`). When
+ * the gateway names a different suggested model, replay on it immediately —
+ * that is the route it says can take the turn. When it names the model we
+ * already used (or none), the only cure is the one the message prescribes:
+ * wait ROUTE_RETRY_DELAY_MS and replay unchanged, abort-aware so a gone
+ * client never waits out the pause.
+ *
+ * Returns the successful replay, or null (the caller relays the original
+ * refusal) when the failure names no recovery, the pause was aborted, or the
+ * replay itself failed — the replay's own error is never more actionable
+ * than the route refusal that triggered it. Only ever called before a byte
+ * of the failed response has reached the client, so an SSE replay is safe. */
+async function retryRoute(
+  ctx: Ctx,
+  jwt: string,
+  body: string,
+  signal: AbortSignal,
+  status: number,
+  errorBody: string,
+): Promise<Response | null> {
+  const suggested = suggestedRouteModel(status, errorBody);
+  if (suggested === null) return null;
+  let asked: Record<string, unknown> | null = null;
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      asked = parsed as Record<string, unknown>;
+    }
+  } catch {
+    return null; // the server layer rejects invalid JSON before this runs
+  }
+  if (!asked) return null; // valid JSON, but not a completion body
+  let nextBody = body;
+  if (asked.model !== suggested) {
+    nextBody = JSON.stringify({ ...asked, model: suggested });
+  } else {
+    const waited = await new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => resolve(true), ROUTE_RETRY_DELAY_MS);
+      signal.addEventListener("abort", () => {
+        clearTimeout(timer);
+        resolve(false);
+      }, { once: true });
+    });
+    if (!waited || signal.aborted) return null;
+  }
+  try {
+    const turnId = crypto.randomUUID();
+    const gravity = ctx.gravityContext?.(jwt);
+    // The replay is its own turn: ad cycle first, same as every send.
+    await ctx.upstream.runAdCycle(jwt, ctx.state.sessionId, turnId, gravity);
+    const second = await ctx.upstream.completions(jwt, nextBody, signal, {
+      sessionId: ctx.state.sessionId,
+      turnId,
+      gravityContext: gravity,
+    });
+    if (!second.ok) {
+      await second.text().catch(() => {}); // drain for connection reuse
+      return null;
+    }
+    return second;
+  } catch {
+    return null;
+  }
+}
+
 /** Send one completion as a CLI-style turn (ad cycle + turn id). If upstream
  * says the session itself is spent (or 426-rejects the id as an unofficial
- * client), rotate and replay once on a fresh one.
+ * client), rotate and replay once on a fresh one. An overloaded route
+ * (`route_unavailable`) replays once too: on the gateway's suggested model
+ * when it differs, otherwise after a short pause.
  *
  * The upstream copy carries `reasoning_effort` clamped onto a level the model
  * accepts; the client's request text is never touched, so cache keys stay on
@@ -155,6 +250,10 @@ export async function completeWithSessionRetry(
   if (!first.ok) {
     const text = await first.text().catch(() => "");
     if (!isSessionTooLong(first.status, text) && !isSessionRejected(first.status, text)) {
+      // An overloaded route recovers on the gateway's suggestion (or a short
+      // pause when it re-names our own model); anything else passes through.
+      const failover = await retryRoute(ctx, jwt, clamped, signal, first.status, text);
+      if (failover) return { upstream: failover, sessionId: ctx.state.sessionId, retried: true };
       return { upstream: replayed(first, text), sessionId: ctx.state.sessionId, retried: false };
     }
     // A concurrent turn may already have rotated past the id this turn used;

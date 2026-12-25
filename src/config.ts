@@ -59,6 +59,9 @@ export const STREAM_TURN_MAX_MS = numEnv("FREEPI_STREAM_TIMEOUT_MS", 3_600_000);
 export const STREAM_IDLE_MAX_MS = numEnv("FREEPI_STREAM_IDLE_MS", 300_000);
 /** Bounds the cheap account reads (/me, /me/stats) used by quota. */
 export const ACCOUNT_READ_TIMEOUT_MS = numEnv("FREEPI_ACCOUNT_READ_TIMEOUT_MS", 20_000);
+/** An overloaded free route (`route_unavailable`) tells the client to "wait a
+ * moment and try again"; this is that moment, before the one bounded replay. */
+export const ROUTE_RETRY_DELAY_MS = numEnv("FREEPI_ROUTE_RETRY_MS", 2_000, { min: 0, max: 30_000 });
 
 /** Local instant estimate: credits per token at 1x multiplier. */
 export const EST_CREDITS_PER_TOKEN = 0.00222;

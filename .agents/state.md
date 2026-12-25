@@ -121,12 +121,27 @@ Exit codes: 0 clean shutdown or our daemon already answers; 1 foreign listener o
 exceptions/rejections remove state (pid-guarded) and exit 1. A live daemon on another port wins over
 `settings.port`.
 
-### Passthrough contract (unchanged)
+### Passthrough contract
 
 429 `retry-after` passthrough; client-disconnect aborts the upstream turn; 10 min JSON / 60 min
 stream deadlines → 504; stream idle watchdog → SSE `stream_idle_timeout` frame + `[DONE]`;
 `reasoning_effort` clamped upstream-only (cache key untouched); starvation retry one rung lower
 (non-stream only); SSE-shaped misses through `StreamTransform` (and hits too, since BUG-2).
+An overloaded free route (`502/503 route_unavailable`) recovers once via `retryRoute()`
+(src/state.ts): replay on the body's `suggested_model` when it differs from the requested model,
+else pause `FREEPI_ROUTE_RETRY_MS` (default 2 s, 0–30 s) and replay unchanged; a failed replay
+relays the ORIGINAL refusal. Session checks keep priority when a body could match both.
+
+### Route failover (2026-12-25, verified)
+
+Upstream's free-tier balancer answers `502 {"reason":"route_unavailable",
+"suggested_model":"particle",…}` on an overloaded route; the plugin relayed it verbatim and the
+host saw a dead turn. `suggestedRouteModel()` + `retryRoute()` in src/state.ts now spend one
+bounded recovery (ad cycle + fresh turn id, spend-safe like the other single retries). A success
+from the replay is cached under the ORIGINAL request key — same precedent as the starvation
+retry. Verified: `npm test` 91/91; regression suite per-file plus
+`test/regressions/route-unavailable.test.mjs` 5/5 (failover, pause-and-replay, bounded,
+failed-replay relays original, non-route 502 untouched).
 
 ### Hosts (verified 2026-12-07)
 

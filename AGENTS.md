@@ -45,4 +45,6 @@ omp plugin link ~/projects/freepi-plugin
 - Models that 403 without purchased credits (`models.showPremium=false`) and free-only filtering live
   in `src/visibility.ts`, shared by provider registration and `/v1/models`.
 - Server binds loopback only; port 8473 with upward probing.
-- Upstream errors pass through and are not cached; only spent-session errors retry (once).
+- Upstream errors pass through and are not cached; spent-session errors retry once, and an
+  overloaded route (`502 route_unavailable`) retries once on the gateway's `suggested_model`
+  (same model: after a `FREEPI_ROUTE_RETRY_MS` pause, default 2 s).

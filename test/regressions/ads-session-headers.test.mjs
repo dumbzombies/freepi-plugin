@@ -22,8 +22,8 @@ import { join } from "node:path";
 const home = mkdtempSync(join(process.env.HOME, "freepi-regress-ads-"));
 process.env.HOME = home;
 process.env.FREEPI_PLUGIN_DATA_DIR = join(home, "data");
-process.env.FREEPI_PLUGIN_PORT = "18894";
-process.env.FREEPI_BASE_URL = "http://127.0.0.1:19984";
+process.env.FREEPI_PLUGIN_PORT = "18897"; // was 18894: quota-command.test.mjs claims it, and parallel node --test runs collide
+process.env.FREEPI_BASE_URL = "http://127.0.0.1:19987";
 process.env.FREEPI_NO_GRAVITY_PIXEL = "1";
 
 const UNOFFICIAL = JSON.stringify({
@@ -68,7 +68,7 @@ const upstream = http.createServer((req, res) => {
   });
 });
 
-await new Promise((r) => upstream.listen(19984, "127.0.0.1", r));
+await new Promise((r) => upstream.listen(19987, "127.0.0.1", r));
 
 const { startServer } = await import("../../src/server.ts");
 const { saveToken } = await import("../../src/token.ts");

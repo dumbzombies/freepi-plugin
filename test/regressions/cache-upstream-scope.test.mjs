@@ -34,7 +34,7 @@ process.env.FREEPI_NO_GRAVITY_PIXEL = "1";
 
 const JWT = "x.eyJleHAiOjIwMDAwMDAwMDB9.s";
 
-function stub(port, label) {
+function stub(label) {
   const server = http.createServer((req, res) => {
     req.resume();
     req.on("end", () => {
@@ -52,19 +52,31 @@ function stub(port, label) {
       res.writeHead(204); res.end();
     });
   });
-  return new Promise((r) => server.listen(port, "127.0.0.1", () => r(server)));
+  // Ephemeral ports: hard-coded ones collide with whatever else lives on the
+  // box (a local proxy held 18901 and this file could not even bind).
+  return new Promise((r) => server.listen(0, "127.0.0.1", () => r(server)));
 }
 
-const upA = await stub(19991, "FROM-UPSTREAM-A");
-const upB = await stub(19992, "FROM-UPSTREAM-B");
+/** A port that is free right now, for a daemon bound a moment later. */
+async function freePort() {
+  const { createServer } = await import("node:net");
+  const s = createServer();
+  await new Promise((r) => s.listen(0, "127.0.0.1", r));
+  const port = s.address().port;
+  await new Promise((r) => s.close(r));
+  return port;
+}
+
+const upA = await stub("FROM-UPSTREAM-A");
+const upB = await stub("FROM-UPSTREAM-B");
 
 const { startServer } = await import("../../src/server.ts");
 const { defaultSettings } = await import("../../src/settings.ts");
 const { saveToken } = await import("../../src/token.ts");
 await saveToken(JWT);
 
-const settingsA = { ...defaultSettings(), baseUrl: "http://127.0.0.1:19991", port: 18901 };
-const settingsB = { ...defaultSettings(), baseUrl: "http://127.0.0.1:19992", port: 18902 };
+const settingsA = { ...defaultSettings(), baseUrl: `http://127.0.0.1:${upA.address().port}`, port: await freePort() };
+const settingsB = { ...defaultSettings(), baseUrl: `http://127.0.0.1:${upB.address().port}`, port: await freePort() };
 
 const body = JSON.stringify({ model: "m", messages: [{ role: "user", content: "same question" }] });
 const post = async (port) => {
@@ -80,7 +92,7 @@ test("a body stored by one upstream is not replayed by another", { timeout: 20_0
   const daemonA = await startServer(settingsA);
   let daemonB = null;
   try {
-    const a = await post(18901);
+    const a = await post(settingsA.port);
     assert.equal(a.layer, "miss");
     assert.match(a.text, /FROM-UPSTREAM-A/);
 
@@ -98,7 +110,7 @@ test("a body stored by one upstream is not replayed by another", { timeout: 20_0
 
     // B comes up afterwards, so it loads A's disk entry.
     daemonB = await startServer(settingsB);
-    const b = await post(18902);
+    const b = await post(settingsB.port);
     assert.match(b.text, /FROM-UPSTREAM-B/, `daemon on ${settingsB.baseUrl} served "${b.text.slice(0, 120)}" (layer ${b.layer})`);
   } finally {
     await daemonA.close();
